@@ -63,6 +63,8 @@ void PressLocalConfirm(uint32_t ms);        // 1P の攻撃ボタン（A）を�
 uint32_t LocalMenuKeysAgeMs();   // 控えの古さ（ゲームが最後にキーボードを読んでからの時間）
 void LocalMenuKeys(bool* prev, bool* next, bool* ok); // 消す前の、この PC の 1P の 上または左・下または右・A（KEY.ini の割り当てとパッド）
 void RefreshSynthKeys();                    // KEY.ini と、パッドの割り当てから、合成するキーの表を作り直す
+bool AnyInputActive();                   // いま、キーボードのキー・パッドのボタンが、どれか押されているか（自動再起動の前に、操作中でないかを見る用）
+int AnyInputSource();                    // 0 = なし。下位8ビット: 1 キー（上位 = VK）/ 2 パッド（winmm）/ 3 パッド（XInput）。診断用
 
 bool Load(KeyConfig* out);                 // false when KEY.ini is missing or too short
 bool Save(const KeyConfig& cfg);           // writes KEY.ini (a .bak_mod copy of the original is made once)

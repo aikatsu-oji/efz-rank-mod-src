@@ -1438,6 +1438,25 @@ void GetLastLockedCharIds(uint8_t* p1, uint8_t* p2)
     if (p2 != nullptr) { *p2 = g_lockedP2CharId.load(); }
 }
 
+void ClearLastLockedCharIds(const char* why)
+{
+    const uint8_t o1 = g_lockedP1CharId.exchange(0xFF);
+    const uint8_t o2 = g_lockedP2CharId.exchange(0xFF);
+    mod::Log("StateExport: locked characters cleared (%s) was p1=%u p2=%u",
+        why != nullptr ? why : "", static_cast<unsigned>(o1), static_cast<unsigned>(o2));
+}
+
+void LogCharSelectLeftover(const char* when)
+{
+    uint8_t p1 = 0xFF, p2 = 0xFF, l1 = 0, l2 = 0, cur = 0xFF;
+    const bool has = ReadScreenObject(1) != 0;
+    const bool ok = has && ReadCharSelectContext(p1, p2, l1, l2, cur, -1);
+    mod::Log("StateExport: char-select object (%s) present=%d read=%d p1=%u locked=%u p2=%u locked=%u | latched p1=%u p2=%u",
+        when != nullptr ? when : "", has ? 1 : 0, ok ? 1 : 0,
+        static_cast<unsigned>(p1), static_cast<unsigned>(l1), static_cast<unsigned>(p2), static_cast<unsigned>(l2),
+        static_cast<unsigned>(g_lockedP1CharId.load()), static_cast<unsigned>(g_lockedP2CharId.load()));
+}
+
 bool CopyExportedState(EFZNetplayState* output, uint32_t outputSize, uint32_t minimumVersion)
 {
     return g_snapshot.Copy(output, outputSize, minimumVersion);

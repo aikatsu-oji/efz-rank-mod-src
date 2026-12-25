@@ -1,4 +1,5 @@
 // ランク機能のオフライン試験（通信なし）。JSON の読み取りと、サーバー応答の解析、設定の読み取り。
+#include "ranked/auto_restart.h"
 #include "ranked/mod_updater.h"
 #include "ranked/json_lite.h"
 #include "ranked/rank_api.h"
@@ -876,6 +877,31 @@ void TestResultGate()
     CHECK(cleared == ResultGate::kGuardFrames + ResultGate::kAfterFrames && !a.Held());
 }
 
+void TestAutoRestart()
+{
+    using namespace ranked::autorestart;
+    Gate g;
+    CHECK(!g.Tick(true, 1000, 8000));            // 条件が成り立ち始めた
+    CHECK(!g.Tick(true, 8999, 8000));            // まだ 8 秒たっていない
+    CHECK(g.Tick(true, 9000, 8000));             // 8 秒続いた
+    CHECK(!g.Tick(false, 9500, 8000));           // 途切れたら、数え直す
+    CHECK(!g.Tick(true, 10000, 8000));
+    CHECK(!g.Tick(true, 17999, 8000));
+    CHECK(g.Tick(true, 18000, 8000));
+    Gate w;                                      // GetTickCount が一周する境目
+    CHECK(!w.Tick(true, 0xFFFFFFF0u, 8000));
+    CHECK(!w.Tick(true, 0x00000100u, 8000));     // 一周後、0x110 ms しかたっていない
+    CHECK(w.Tick(true, 0xFFFFFFF0u + 8000u, 8000));
+    CHECK(StripProgramToken(L"\"C:\\Games\\EFZ\\efz.exe\" -w --x 1") == L"-w --x 1");
+    CHECK(StripProgramToken(L"C:\\EFZ\\efz.exe") == L"");
+    CHECK(StripProgramToken(L"  efz.exe   a b ") == L"a b ");
+    CHECK(DirectoryOf(L"C:\\Games\\EFZ\\efz.exe") == L"C:\\Games\\EFZ");
+    const std::wstring cmd = BuildRelaunchCommand(L"C:\\Games\\EFZ\\efz.exe", L"\"C:\\Games\\EFZ\\efz.exe\" -w");
+    CHECK(cmd.find(L"cmd.exe /d /s /c \"") == 0);
+    CHECK(cmd.find(L"start \"\" /d \"C:\\Games\\EFZ\" \"C:\\Games\\EFZ\\efz.exe\" -w\"") != std::wstring::npos);
+    CHECK(BuildRelaunchCommand(L"C:\\a\\efz.exe", L"efz.exe").find(L"efz.exe\"\"") != std::wstring::npos);   // 引数なし
+}
+
 void TestBetween()
 {
     using namespace ranked;
@@ -1023,6 +1049,7 @@ int main()
     TestSessionStage4();
     TestUdpBridge();
     TestBetween();
+    TestAutoRestart();
     TestNews();
     TestResultGate();
     TestExitSafeThread();

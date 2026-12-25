@@ -335,6 +335,32 @@ bool SavePadMap(const PadMap& map)
     return ok;
 }
 
+int AnyInputSource()
+{
+    // Only input given to this game counts: keys typed in another window do not.
+    {
+        DWORD fgPid = 0;
+        const HWND fg = GetForegroundWindow();
+        if (fg == nullptr) { return 0; }
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid != GetCurrentProcessId()) { return 0; }
+    }
+    // VK 0xE0 and above are IME / OEM special keys (a Japanese keyboard's half/full-width key reads as held): not typing.
+    for (int vk = 8; vk < 0xE0; ++vk)
+    {
+        if (vk == VK_NUMLOCK || vk == VK_CAPITAL || vk == VK_SCROLL) { continue; }   // state keys, not "held down"
+        if ((GetAsyncKeyState(vk) & 0x8000) != 0) { return (vk << 8) | 1; }
+    }
+    for (int o = 0; o < 2; ++o)
+    {
+        if (ReadPad(o, 0) != 0) { return (o << 8) | 2; }
+        if (ReadXExtra(o, 0) != 0) { return (o << 8) | 3; }
+    }
+    return 0;
+}
+
+bool AnyInputActive() { return AnyInputSource() != 0; }
+
 void SetActivePadMap(const PadMap& map)
 {
     bool any = false;

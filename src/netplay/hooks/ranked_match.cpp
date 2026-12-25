@@ -285,6 +285,9 @@ void Begin(ranked::UdpBridge* bridge, const Params& params)
 {
     End("begin");
     ResetDriver();
+    // A match that begins must not report characters left from an earlier one; log what the select screen holds first.
+    netplay::bridge::state_export::LogCharSelectLeftover("match begin");
+    netplay::bridge::state_export::ClearLastLockedCharIds("match begin");
     g.params = params;
     g.bridge = bridge;
     mod::Log("ranked_match: begin role=%s peer=%s", params.role.c_str(), params.peerHost.empty() ? "none" : "given");
@@ -535,6 +538,13 @@ void Tick()
             mod::Log("ranked_match: playing phase=%d scoresValid=%d p1=%d p2=%d reported=%d/%d",
                 static_cast<int>(st.phase), static_cast<int>(st.sessionScoresValid),
                 static_cast<int>(st.sessionP1Wins), static_cast<int>(st.sessionP2Wins), g.reportedHost, g.reportedGuest);
+            // Same line on both PCs: lets the two logs be compared (settings, delay, ping, latched characters).
+            uint8_t lc1 = 0xFF, lc2 = 0xFF;
+            netplay::bridge::state_export::GetLastLockedCharIds(&lc1, &lc2);
+            mod::Log("ranked_match: sync-diag role=%s delay=%d ping=%d active=%d chars=%u/%u mode=%d sessionByte=%d syncReady=%d localInit=%d build=%s",
+                g.params.role.c_str(), st.rollbackFrames, st.pingMs, st.activePlayer,
+                static_cast<unsigned>(lc1), static_cast<unsigned>(lc2), st.syncGameMode, st.syncSessionByte,
+                st.vsHumanSyncReady, st.localInitApplied, g_selfBuild.empty() ? "?" : g_selfBuild.c_str());
         }
         if (st.sessionScoresValid != 0)
         {
@@ -712,6 +722,7 @@ void End(const char* why, bool cancelSession)
 {
     if (g.state == State::Idle) { return; }
     mod::Log("ranked_match: end (%s)", why != nullptr ? why : "");
+    netplay::bridge::state_export::LogCharSelectLeftover(why != nullptr ? why : "end");
     if (g.bridge != nullptr && g.state != State::Linking)
     {
         mod::Log("ranked_match: final udp %s", g.bridge->DescribeStats().c_str());

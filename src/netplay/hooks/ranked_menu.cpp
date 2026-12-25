@@ -21,6 +21,7 @@
 #include "netplay/bridge/takeover_internal.h"
 #include "netplay/hooks/menu_query.h"
 #include "netplay/core/video_player.h"
+#include "ranked/auto_restart.h"
 #include "ranked/chat_phrases.h"
 #include "ranked/between_sync.h"
 #include "ranked/news.h"
@@ -3935,11 +3936,85 @@ void PostFrameTick()
     }
 }
 
+// After the mod updated itself, the new DLL is used only from the next start: restart the game by itself, but only when
+// nothing is going on (title screen, no match / search / menu open) for a few seconds, and only once per update.
+void MaybeRestartForUpdate()
+{
+    static ranked::autorestart::Gate gate;
+    static bool s_done = false;
+    if (s_done || !netplay::update_check::IsUpdateInstalled()) { return; }
+    if (LauncherOwned())
+    {
+        // The launcher started this game and watches it: a game that ends and comes back would look like the end of a match there.
+        s_done = true;
+        mod::Log("auto-restart: this game was started by the launcher; not restarting (start the game again by hand to use the new mod)");
+        return;
+    }
+    namespace fr2 = netplay::bridge::frontend_return;
+    const std::string tag = netplay::update_check::InstalledVersion();
+    wchar_t envBuf[64] = {};
+    const DWORD envLen = GetEnvironmentVariableW(L"EFZ_RANK_RESTARTED", envBuf, 64);
+    if (envLen > 0 && envLen < 64)
+    {
+        std::wstring prev = envBuf;
+        if (std::string(prev.begin(), prev.end()) == tag)
+        {
+            // Already restarted once for this version and it is still not the running one: do not loop.
+            s_done = true;
+            mod::Log("auto-restart: already restarted once for %s; not again", tag.c_str());
+            return;
+        }
+    }
+    const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
+    const bool sessionIdle = ph == ranked::SessionPhase::Offline || ph == ranked::SessionPhase::Connecting
+        || ph == ranked::SessionPhase::Connected || ph == ranked::SessionPhase::Failed;
+    const bool safe = sessionIdle && !g_pageOpen && !g_matchBusy.load() && TrialAllowed()
+        && !netplay::ranked_match::Active() && netplay::ranked_match::ResultsPosted()
+        && !fr2::IsReturningToFrontend() && fr2::CaptureFrontendContext().screen == fr2::ScreenId::Title
+        && !netplay::hooks::IsNetplayMenuActive() && !netplay::hooks::IsInLobby()
+        && !netplay::key_ini::AnyInputActive();   // a key or pad button is held: someone is using the game right now
+    {
+        // While an update waits for a quiet moment, say every 15 s what is in the way (a field diagnosis, and the way to see it work).
+        static DWORD s_lastWhy = 0;
+        const DWORD tn = GetTickCount();
+        if (!safe && tn - s_lastWhy >= 15000u)
+        {
+            s_lastWhy = tn;
+            mod::Log("auto-restart: waiting - session=%d page=%d busy=%d trial=%d matchActive=%d posted=%d returning=%d screen=%d netMenu=%d lobby=%d input=0x%X",
+                static_cast<int>(ph), g_pageOpen ? 1 : 0, g_matchBusy.load() ? 1 : 0, TrialAllowed() ? 1 : 0,
+                netplay::ranked_match::Active() ? 1 : 0, netplay::ranked_match::ResultsPosted() ? 1 : 0,
+                fr2::IsReturningToFrontend() ? 1 : 0, static_cast<int>(fr2::CaptureFrontendContext().screen),
+                netplay::hooks::IsNetplayMenuActive() ? 1 : 0, netplay::hooks::IsInLobby() ? 1 : 0, netplay::key_ini::AnyInputSource());
+        }
+    }
+    if (!gate.Tick(safe, GetTickCount(), ranked::autorestart::kGraceMs)) { return; }
+
+    wchar_t exe[MAX_PATH * 2] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH * 2 - 1);
+    if (n == 0) { s_done = true; mod::Log("auto-restart: cannot find the game exe; not restarting"); return; }
+    std::wstring cmd = ranked::autorestart::BuildRelaunchCommand(std::wstring(exe, n), GetCommandLineW());
+    SetEnvironmentVariableW(L"EFZ_RANK_RESTARTED", std::wstring(tag.begin(), tag.end()).c_str());   // inherited by the new game
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    s_done = true;   // one try per run
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+    {
+        mod::Log("auto-restart: could not start the new game (error %lu); staying open", static_cast<unsigned long>(GetLastError()));
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    mod::Log("auto-restart: mod %s installed; restarting the game now", tag.c_str());
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
 void BackgroundTick()
 {
     g_lastBackgroundTickMs = NowMs();
     EnsureInputHook();   // 入力のフック（パッド→キーの足し合わせ）は、つながっていなくても、起動直後から入れる。以前は、接続したあと（または別の経路の呼び出し）まで、入らなかった
     netplay::update_check::Start();      // once per launch (guarded inside): looks for a newer mod and installs it for the next start
+    MaybeRestartForUpdate();
     MaybeQuietRefresh();
     {
         // NETPLAY のロビー（LOBBY BROWSER）に入ったとき、設定（サーバー・トークン）を、まだ読んでいなければ、一度だけ読む（ランクのメニューを開かなくても、人数を知らせられるように）

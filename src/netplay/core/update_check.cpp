@@ -344,6 +344,12 @@ bool IsUpdateInstalled()
     return !g_installed.empty();
 }
 
+std::string InstalledVersion()
+{
+    ScopedLock guard(g_lock);
+    return g_installed;
+}
+
 // The sentence has a "%s" for the version, so it can be translated (Tr) as a fixed string.
 const char* StatusFormat()
 {
