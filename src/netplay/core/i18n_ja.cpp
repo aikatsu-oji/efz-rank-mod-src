@@ -942,7 +942,10 @@ extern const Entry kJapanese[] = {
     {"Could not reach the character select", "キャラクター選択へ進めませんでした"},
     {"Close the NETPLAY menu first", "先に NETPLAY のメニューを閉じてください"},
     {"No trial in this difficulty yet", "この難易度のお題は、まだありません"},
-    {"Start / F9: trial list    BACK / %s: reset    L / R (%s / %s): previous / next", "スタート / F9: 一覧   BACK / %s: リセット   L / R（%s / %s）: 前へ / 次へ"},
+    {"Start / F9: trial list", "スタート / F9: 一覧"},
+    {"%s: reset", "%s: リセット"},
+    {"%s (%s / %s): previous / next", "%s（%s / %s）: 前へ / 次へ"},
+    {"%s / %s: previous / next", "%s / %s: 前へ / 次へ"},
 };
 extern const std::size_t kJapaneseCount = sizeof(kJapanese) / sizeof(kJapanese[0]);
 }

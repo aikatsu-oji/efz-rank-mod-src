@@ -357,8 +357,19 @@ static void TestComboStats()
     CHECK(st2.Info().maxDamage == 0 && st2.Info().hpBefore == -1);
 }
 
+void TestPadKeys()
+{
+    CHECK(FindPadKey("LB") != nullptr && FindPadKey("LB")->xinput == 0x0100 && FindPadKey("LB")->code == 5);
+    CHECK(FindPadKey("rb") != nullptr && FindPadKey("rb")->code == 6);
+    CHECK(FindPadKey("R1") == FindPadKey("RB"));
+    CHECK(FindPadKey("select") == FindPadKey("BACK") && FindPadKey("BACK")->code == 7);
+    CHECK(FindPadKey("none") != nullptr && FindPadKey("none")->xinput == 0);
+    CHECK(FindPadKey("A") == nullptr && FindPadKey("START") == nullptr && FindPadKey("") == nullptr);
+}
+
 int main()
 {
+    TestPadKeys();
     TestComboStats();
     TestSuccess();
     TestFailures();

@@ -86,6 +86,14 @@ std::atomic<int> g_testKey{0};        // 試験用の台本からの押下（1 �
 netplay::ranked_menu::MenuKeys g_menuPrev;
 // キーボードのキー（ini の [ComboTrial]。DIK_xxx か None）
 std::string g_keyResetName = "DIK_9", g_keyPrevName = "DIK_7", g_keyNextName = "DIK_8", g_keyDemoName = "DIK_6";
+// パッドのボタン（ini の [ComboTrial] PadPrev / PadNext / PadReset。LB RB X Y L3 R3 BACK か None。既定は LB / RB / BACK）
+PadKey g_padPrev = {"LB", 0x0100, 5, "L"}, g_padNext = {"RB", 0x0200, 6, "R"}, g_padReset = {"BACK", 0x0020, 7, "BACK"};
+// そのボタンが、ゲームの入力（方向・攻撃）に割り当ててあるか。割り当ててあれば、ここでは使わない
+// （アケコンの R に強攻撃を置いていると、コンボの途中で、次のお題に切り替わってしまう。ユーザーの報告 2026-12-25）
+bool PadTaken(const PadKey& k) { return k.xinput != 0 && k.code >= 1 && k.code <= 16 && (netplay::key_ini::BoundPadButtons() & (1u << (k.code - 1))) != 0; }
+// 前へ / 次へは、対で扱う: どちらかが、ゲームの入力に使われていれば、両方とも使わない（片方だけ動くと、戻れなくなる）
+bool PadSwitchOn() { return !PadTaken(g_padPrev) && !PadTaken(g_padNext) && (g_padPrev.xinput != 0 || g_padNext.xinput != 0); }
+bool PadResetOn() { return g_padReset.xinput != 0 && !PadTaken(g_padReset); }
 void LoadKeysOnce()
 {
     static bool s_done = false;
@@ -96,6 +104,11 @@ void LoadKeysOnce()
     g_keyNextName = netplay::panel_hotkey::LoadTrialKey(L"KeyNext", "DIK_8");
     g_keyDemoName = netplay::panel_hotkey::LoadTrialKey(L"KeyDemo", "DIK_6");
     mod::Log("combo_trial: keys reset=%s prev=%s next=%s demo=%s", g_keyResetName.c_str(), g_keyPrevName.c_str(), g_keyNextName.c_str(), g_keyDemoName.c_str());
+    auto pad = [](const wchar_t* key, const PadKey& fallback) { const PadKey* k = FindPadKey(netplay::panel_hotkey::LoadTrialText(key, fallback.name)); return k != nullptr ? *k : fallback; };
+    g_padPrev = pad(L"PadPrev", g_padPrev);
+    g_padNext = pad(L"PadNext", g_padNext);
+    g_padReset = pad(L"PadReset", g_padReset);
+    mod::Log("combo_trial: pad reset=%s prev=%s next=%s", g_padReset.name, g_padPrev.name, g_padNext.name);
 }
 std::string KeyLabel(const std::string& value) { return value == "None" ? std::string("-") : netplay::panel_hotkey::Display(value); }
 // 案内の文の %s に、キーの名前を入れる（3つまで）
@@ -959,13 +972,25 @@ void RenderTick()
     if (g_menuOpen.load()) { FrameTick(); MenuTick(); return; }
     if (g_visible.load())
     {
-        // パッド: BACK（SELECT）= リセット、L / R = 前へ / 次へ
+        // パッド: BACK（SELECT）= リセット、L / R = 前へ / 次へ（ini の [ComboTrial] PadReset / PadPrev / PadNext で変えられる）。
+        // ゲームの入力に割り当ててあるボタンは、使わない（PadTaken）
         static bool s_backPrev = false, s_lbPrev = false, s_rbPrev = false;
+        static int s_logged = -1;
         const netplay::ranked_menu::MenuKeys mk = netplay::ranked_menu::ReadMenuKeys();
-        if (mk.back && !s_backPrev) { pressed[2] = true; }
-        if (mk.lb && !s_lbPrev) { pressed[0] = true; }
-        if (mk.rb && !s_rbPrev) { pressed[1] = true; }
-        s_backPrev = mk.back; s_lbPrev = mk.lb; s_rbPrev = mk.rb;
+        const bool switchOn = PadSwitchOn(), resetOn = PadResetOn();
+        const int state = (switchOn ? 1 : 0) | (resetOn ? 2 : 0);
+        if (state != s_logged)
+        {
+            s_logged = state;
+            mod::Log("combo_trial: pad buttons in battle: prev/next %s, reset %s (bound to the game = 0x%04X)", switchOn ? "on" : "off", resetOn ? "on" : "off", static_cast<unsigned>(netplay::key_ini::BoundPadButtons()));
+        }
+        const bool back = resetOn && (mk.pad & g_padReset.xinput) != 0;
+        const bool lb = switchOn && (mk.pad & g_padPrev.xinput) != 0;
+        const bool rb = switchOn && (mk.pad & g_padNext.xinput) != 0;
+        if (back && !s_backPrev) { pressed[2] = true; }
+        if (lb && !s_lbPrev) { pressed[0] = true; }
+        if (rb && !s_rbPrev) { pressed[1] = true; }
+        s_backPrev = back; s_lbPrev = lb; s_rbPrev = rb;
     }
     {
         // 試験用の台本（reset / demo）
@@ -1701,7 +1726,21 @@ bool GetHud(Hud* out)
         if (!g_notice.empty() && GetTickCount64() < g_noticeUntil) { h.title = g_notice; *out = h; return true; }
         return false;
     }
-    h.hint = FormatKeys(netplay::i18n::Tr("Start / F9: trial list    BACK / %s: reset    L / R (%s / %s): previous / next"), KeyLabel(g_keyResetName), KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName));
+    {
+        // キーの案内: パッドのボタンは、いま効くものだけを出す（ゲームの入力に割り当ててあって、使わないボタンは、出さない）
+        LoadKeysOnce();
+        std::string reset = KeyLabel(g_keyResetName);
+        if (PadResetOn()) { reset = std::string(g_padReset.label) + " / " + reset; }
+        std::string sw;
+        if (PadSwitchOn())
+        {
+            std::string padLabel = g_padPrev.label;
+            if (g_padNext.xinput != 0) { if (!padLabel.empty()) { padLabel += " / "; } padLabel += g_padNext.label; }
+            sw = FormatKeys(netplay::i18n::Tr("%s (%s / %s): previous / next"), padLabel, KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName));
+        }
+        else { sw = FormatKeys(netplay::i18n::Tr("%s / %s: previous / next"), KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName)); }
+        h.hint = std::string(netplay::i18n::Tr("Start / F9: trial list")) + "   " + FormatKeys(netplay::i18n::Tr("%s: reset"), reset) + "   " + sw;
+    }
     if (g_off.comboInfo)
     {
         // コンボの情報: 直前の1発・コンボの合計・これまでの最大 / 体力の前後 / 両者のゲージの増減（コンボの始まりから）

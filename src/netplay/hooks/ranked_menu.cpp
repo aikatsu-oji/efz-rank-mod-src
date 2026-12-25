@@ -910,7 +910,7 @@ bool ForegroundIsThisProcess()
 
 // XInput のコントローラー（Xbox 系）。つながっていなければ、何も起きない。DirectInput のパッド・アケコンは、
 // ゲーム自身の入力（ゲームのキー設定どおり）で動く。XInput は、それに足す形で、読む。
-struct PadState { bool up = false, down = false, left = false, right = false, a = false, b = false, lb = false, rb = false, back = false, start = false, y = false, x = false; };
+struct PadState { bool up = false, down = false, left = false, right = false, a = false, b = false, lb = false, rb = false, back = false, start = false, y = false, x = false; unsigned raw = 0; };
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, void*);
 XInputGetStateFn g_xinputGetState = nullptr;
 bool g_xinputTried = false;
@@ -948,6 +948,7 @@ PadState ReadPad()
         r.down |= (w & 0x0002) != 0 || ly < -kDead;
         r.left |= (w & 0x0004) != 0 || lx < -kDead;
         r.right |= (w & 0x0008) != 0 || lx > kDead;
+        r.raw |= w;                      // 全部のパッドの、ボタンのビットの和（コンボトライアルの、ボタンの割り当て用）
         r.back |= (w & 0x0020) != 0;     // Back / Select
         r.start |= (w & 0x0010) != 0;    // Start
         r.lb |= (w & 0x0100) != 0;
@@ -4121,6 +4122,7 @@ MenuKeys ReadMenuKeys()
     r.rb = pad.rb;
     r.back = pad.back;   // コンボトライアル: 位置とゲージを戻す
     r.y = pad.y;         // コンボトライアルの一覧: お手本を再生
+    r.pad = pad.raw;     // コンボトライアルの対戦中: 前へ・次へ・リセットのボタン（ini で変えられる）
     return r;
 }
 

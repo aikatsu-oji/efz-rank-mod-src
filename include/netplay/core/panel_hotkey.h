@@ -31,6 +31,7 @@ std::string LoadChat();
 std::string LoadMulti();
 // Combo trial keyboard keys: ini section [ComboTrial], key `name` (KeyReset / KeyPrev / KeyNext / KeyDemo), as DIK_xxx or None. `fallback` when missing or not a key.
 std::string LoadTrialKey(const wchar_t* name, const char* fallback);
+std::string LoadTrialText(const wchar_t* name, const char* fallback);   // [ComboTrial] の値を、そのまま（前後の空白は除く。無ければ fallback）
 bool LoadDumpInput();      // [Debug] DumpInput=1: log every change of the game system input bytes (for investigating the input layout)
 bool LoadPreviewOffer();   // [Debug] PreviewOffer=1: show a sample "opponent found" dialog (for screenshots; no match is made)
 

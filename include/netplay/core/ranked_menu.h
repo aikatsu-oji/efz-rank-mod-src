@@ -160,7 +160,7 @@ bool InputBlocked();
 bool IsBattleFrozen();
 // メニュー用の入力（押している間 true）: キーボードの矢印・Enter・X、ゲームのキー設定（1P の方向・決定）、パッド（XInput の方向・A・B）。
 // ランクのパネルの外（コンボトライアルのメニュー）から使う。ゲームの窓が前面のときだけ、キーボードを見る。
-struct MenuKeys { bool up = false, down = false, left = false, right = false, ok = false, no = false, lb = false, rb = false, back = false, y = false; };   // lb / rb = パッドの L / R（肩のボタン）
+struct MenuKeys { bool up = false, down = false, left = false, right = false, ok = false, no = false, lb = false, rb = false, back = false, y = false; unsigned pad = 0; };   // lb / rb = パッドの L / R（肩のボタン）
 MenuKeys ReadMenuKeys();
 // コンボトライアルを、動かしてよいか（通信対戦・ランクの対戦の間は false。一覧を開くと対戦が止まるので、そのあいだは出さない）
 bool TrialAllowed();

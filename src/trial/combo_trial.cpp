@@ -625,4 +625,20 @@ std::vector<InputToken> TokenizeInput(const std::string& input)
     }
     return out;
 }
+
+const PadKey* FindPadKey(const std::string& name)
+{
+    static const PadKey kKeys[] = {
+        {"LB", 0x0100, 5, "L"}, {"RB", 0x0200, 6, "R"}, {"BACK", 0x0020, 7, "BACK"}, {"X", 0x4000, 3, "X"}, {"Y", 0x8000, 4, "Y"},
+        {"L3", 0x0040, 9, "L3"}, {"R3", 0x0080, 10, "R3"}, {"None", 0, 0, ""},
+    };
+    std::string up;
+    for (char ch : name) { up.push_back(ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : ch); }
+    if (up == "L" || up == "L1") { up = "LB"; }
+    if (up == "R" || up == "R1") { up = "RB"; }
+    if (up == "SELECT") { up = "BACK"; }
+    if (up == "NONE") { up = "None"; }
+    for (const PadKey& k : kKeys) { if (up == k.name) { return &k; } }
+    return nullptr;
+}
 }

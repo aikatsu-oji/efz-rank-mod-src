@@ -184,4 +184,10 @@ struct InputToken
     std::string text;     // Text: そのまま出す文字（"+"、"/"、"連打" など）
 };
 std::vector<InputToken> TokenizeInput(const std::string& input);
+
+// 対戦中の操作（前へ・次へ・リセット）に使える、パッドのボタン。ini の [ComboTrial] PadPrev / PadNext / PadReset に、名前で書く。
+// xinput = XInput のボタンのビット、code = ゲームのキー設定でのボタン番号（1〜16。winmm と同じ並び）、label = 画面に出す名前。
+// "None" は、使わない（xinput = 0）。決定・キャンセル（A / B）と、一覧を開く START は、選べない。
+struct PadKey { const char* name; unsigned xinput; int code; const char* label; };
+const PadKey* FindPadKey(const std::string& name);   // 大文字・小文字は区別しない。知らない名前は nullptr
 }

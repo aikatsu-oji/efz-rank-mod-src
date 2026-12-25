@@ -181,6 +181,18 @@ bool Save(const std::string& value)
 
 
 
+std::string LoadTrialText(const wchar_t* name, const char* fallback)
+{
+    const std::wstring path = IniPath();
+    if (path.empty()) { return fallback; }
+    wchar_t buf[64] = {};
+    GetPrivateProfileStringW(L"ComboTrial", name, L"", buf, 64, path.c_str());
+    std::string value = ToNarrow(buf);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) { value.pop_back(); }
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) { value.erase(value.begin()); }
+    return value.empty() ? std::string(fallback) : value;
+}
+
 std::string LoadTrialKey(const wchar_t* name, const char* fallback)
 {
     const std::wstring path = IniPath();

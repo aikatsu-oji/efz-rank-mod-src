@@ -30,6 +30,9 @@ constexpr int kSlots = 8;   // Up, Down, Left, Right, A, B, C, D
 struct PadMap { Binding b[2][8]; };
 bool LoadPadMap(PadMap* out);               // efz_rank_mod.ini の [PadBindings]
 bool SavePadMap(const PadMap& map);
+// ゲームの入力（1P・2P の方向とボタン）に割り当ててある、パッドのボタン: bit (番号 - 1)。KEY.ini（選んでいる設定）と、[PadBindings] の両方。
+// 1 秒おきに読み直す（コンボトライアルが、対戦で使うボタンを、切り替えやリセットに使わないため）
+uint32_t BoundPadButtons();
 void SetActivePadMap(const PadMap& map);    // 入力のフックが使う割り当て（毎フレーム足し合わせる）
 void ApplyPadLayer(void* gameSystem);       // （使わない。以前の方式: ゲームの入力欄へ直接足す。対戦画面では届かなかった）
 

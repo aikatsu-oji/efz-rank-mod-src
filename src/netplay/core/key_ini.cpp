@@ -343,6 +343,23 @@ void SetActivePadMap(const PadMap& map)
     if (g_synthInstalled) { RefreshSynthKeys(); }
 }
 
+uint32_t BoundPadButtons()
+{
+    static std::atomic<uint32_t> s_mask{0};
+    static std::atomic<ULONGLONG> s_at{0};
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG at = s_at.load();
+    if (at != 0 && now - at < 1000) { return s_mask.load(); }
+    s_at = now;
+    uint32_t mask = 0;
+    auto add = [&](Binding b) { if (b.device != 0 && b.code >= 1 && b.code <= 16) { mask |= 1u << (b.code - 1); } };
+    KeyConfig cfg;
+    if (Load(&cfg)) { for (int p = 0; p < 2; ++p) { for (int s = 0; s < kSlots; ++s) { add(cfg.Get(p, s)); } } }
+    for (int p = 0; p < 2; ++p) { for (int s = 0; s < 8; ++s) { add(g_activePad[p][s]); } }
+    s_mask = mask;
+    return mask;
+}
+
 void ApplyPadLayer(void* gameSystem)
 {
     if (gameSystem == nullptr || !g_activePadAny) { return; }
