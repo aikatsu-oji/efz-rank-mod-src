@@ -1,0 +1,74 @@
+{
+  "character": "nagamori",
+  "why": "お手本を作れていないので、一覧から外してある。相手がジャンプした所へ J強を当てて始まる（リプレイ 1-2）。練習モードの相手を動かせるようになったら、戻す。",
+  "trials": [
+    {
+      "id": "nagamori-jc-hook",
+      "title": "J強ひっかけ",
+      "level": "advanced",
+      "note": "空中の相手に、J強を引っかけたところから。\n「J強 > 空中ダッシュ > J中 > J強」を2回、着地をはさんで続ける。",
+      "steps": [
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "近中",
+          "move": 201
+        },
+        {
+          "label": "遠中",
+          "move": 202
+        },
+        {
+          "label": "立強",
+          "move": 203
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        }
+      ]
+    }
+  ]
+}

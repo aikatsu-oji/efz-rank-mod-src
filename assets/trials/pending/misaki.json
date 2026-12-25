@@ -1,0 +1,123 @@
+{
+  "character": "misaki",
+  "trials": [
+    {
+      "id": "misaki-02",
+      "title": "中央・赤ICコンボ",
+      "level": "intermediate",
+      "note": "画面中央の、赤ICを使う形。\n屈強が当たったら 22+強（IC）。\n動けるようになったら、ダッシュ弱で拾う。",
+      "steps": [
+        {
+          "label": "屈弱",
+          "move": 204,
+          "hits": 2
+        },
+        {
+          "label": "屈中",
+          "move": 205
+        },
+        {
+          "label": "屈強",
+          "move": 206
+        },
+        {
+          "label": "IC（22+強）",
+          "info": true
+        },
+        {
+          "label": "D弱",
+          "move": 230,
+          "hits": 2
+        },
+        {
+          "label": "近中",
+          "moves": [
+            201,
+            202
+          ]
+        },
+        {
+          "label": "623弱",
+          "move": 257
+        }
+      ],
+      "why": "お手本がまだ無い"
+    },
+    {
+      "id": "misaki-03",
+      "title": "画面端・赤ICコンボ",
+      "level": "advanced",
+      "note": "画面端の、赤ICを使う形。\n屈強が当たったら 22+強（IC）。\n地上の「近中 > 強」から、ジャンプして「弱 > 中 > 強」。着地して、もう一度。",
+      "steps": [
+        {
+          "label": "屈弱",
+          "move": 204,
+          "hits": 2
+        },
+        {
+          "label": "屈中",
+          "move": 205
+        },
+        {
+          "label": "屈強",
+          "move": 206
+        },
+        {
+          "label": "IC（22+強）",
+          "info": true
+        },
+        {
+          "label": "D弱",
+          "move": 230
+        },
+        {
+          "label": "近中",
+          "moves": [
+            201,
+            202
+          ]
+        },
+        {
+          "label": "立強",
+          "move": 203
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "近中",
+          "moves": [
+            201,
+            202
+          ]
+        },
+        {
+          "label": "立強",
+          "move": 203
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        }
+      ],
+      "why": "お手本がまだ無い"
+    }
+  ]
+}

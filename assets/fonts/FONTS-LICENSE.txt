@@ -1,0 +1,18 @@
+Bundled fonts in this folder
+============================
+
+These font files are NOT part of the mod's MIT license. They keep their own
+licenses, summarized below. This note is shipped alongside the fonts so the
+attribution travels with them.
+
+NotoSansCJKjp-Regular.ttf
+    Noto Sans CJK JP.
+    Copyright 2014-2021 Adobe (http://www.adobe.com/). Noto is a trademark of
+    Google Inc. Source: https://github.com/notofonts/noto-cjk
+    SIL Open Font License, Version 1.1 (https://openfontlicense.org).
+    Freely redistributable. The full license text is in OFL.txt in this folder;
+    keep it together with the fonts. Converted from the upstream CFF/OTF to
+    TrueType outlines with fontTools/cu2qu for stb_truetype compatibility.
+
+Microsoft fonts (Meiryo, Yu Gothic) are NOT included in this repository. When one
+is selected, the mod reads the copy installed in Windows.

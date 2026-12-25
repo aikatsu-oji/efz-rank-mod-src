@@ -1,0 +1,416 @@
+{
+  "character": "nagamori",
+  "trials": [
+    {
+      "id": "nagamori-01",
+      "title": "立弱 > 立中 > 立強",
+      "level": "beginner",
+      "note": "弱・中・強を、順番につなげる基本のチェーンコンボ。\n当たったのを見てから、次のボタンを押す。",
+      "steps": [
+        {
+          "label": "立弱",
+          "move": 200
+        },
+        {
+          "label": "立中",
+          "moves": [
+            201,
+            202
+          ]
+        },
+        {
+          "label": "立強",
+          "move": 203
+        }
+      ]
+    },
+    {
+      "id": "nagamori-02",
+      "title": "屈弱 > 屈中 > 屈強",
+      "level": "beginner",
+      "note": "しゃがんだまま、順につなげる。\n下を入れたまま、ボタンだけを順に押す。",
+      "steps": [
+        {
+          "label": "屈弱",
+          "move": 204
+        },
+        {
+          "label": "屈中",
+          "move": 205
+        },
+        {
+          "label": "屈強",
+          "move": 206
+        }
+      ]
+    },
+    {
+      "id": "nagamori-03",
+      "title": "立弱 > 近中 > 遠中 > 立強",
+      "level": "beginner",
+      "note": "立中を2回押すと、近中から遠中につながる。\n当たったのを見てから、次のボタンを押す。",
+      "steps": [
+        {
+          "label": "立弱",
+          "move": 200
+        },
+        {
+          "label": "近中",
+          "move": 201
+        },
+        {
+          "label": "遠中",
+          "move": 202
+        },
+        {
+          "label": "立強",
+          "move": 203
+        }
+      ]
+    },
+    {
+      "id": "nagamori-04",
+      "title": "屈弱 > 屈中 > 遠中",
+      "level": "beginner",
+      "note": "屈中のあと、下を離して中を押すと、遠中につながる。\n当たったのを見てから、次のボタンを押す。",
+      "steps": [
+        {
+          "label": "屈弱",
+          "move": 204
+        },
+        {
+          "label": "屈中",
+          "move": 205
+        },
+        {
+          "label": "遠中",
+          "move": 202
+        }
+      ]
+    },
+    {
+      "id": "nagamori-10",
+      "title": "立弱 x2 > 立中 > 屈強",
+      "level": "beginner",
+      "note": "弱を2回当ててから、中、強へつなげる。\n当たったのを見てから、次のボタンを押す。",
+      "steps": [
+        {
+          "label": "立弱",
+          "move": 200,
+          "hits": 2
+        },
+        {
+          "label": "立中",
+          "moves": [
+            201,
+            202
+          ]
+        },
+        {
+          "label": "屈強",
+          "move": 206
+        }
+      ]
+    },
+    {
+      "id": "nagamori-05",
+      "title": "中スラッシュ始動",
+      "level": "advanced",
+      "start": "x:240,316",
+      "note": "623+中（スラッシュ）から、立強で浮かせて空中へ。\nJ中 > 空中ダッシュ（66）> J中 のあと、J強は少し遅らせる。\n着地したら、少し下がってから近中。",
+      "steps": [
+        {
+          "label": "623中",
+          "move": 251,
+          "hits": 2
+        },
+        {
+          "label": "立強",
+          "move": 203
+        },
+        {
+          "label": "J中",
+          "move": 208,
+          "hits": 2
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "近中",
+          "move": 201
+        },
+        {
+          "label": "遠中",
+          "move": 202
+        },
+        {
+          "label": "立強",
+          "move": 203
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        }
+      ]
+    },
+    {
+      "id": "nagamori-06",
+      "title": "鞄 > 赤IC",
+      "level": "advanced",
+      "start": "x:374,433.83",
+      "note": "6+中（鞄）が当たったら、22+強（IC）。\nすぐに 623+中、着地してダッシュ強（66+強）から空中へ。\n2回目のダッシュ強のあとは、J強 > もう一度ジャンプ > J弱 > J中 > J強。",
+      "steps": [
+        {
+          "label": "6中",
+          "move": 216
+        },
+        {
+          "label": "IC（22+強）",
+          "info": true
+        },
+        {
+          "label": "623中",
+          "move": 251,
+          "hits": 2
+        },
+        {
+          "label": "D強",
+          "move": 232
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "D強",
+          "move": 232
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J強",
+          "move": 209
+        }
+      ]
+    },
+    {
+      "id": "nagamori-07",
+      "title": "屈中 > 屈強 > ダッシュ強",
+      "level": "advanced",
+      "start": "x:515.25,619",
+      "note": "相手が画面端。屈強が6回当たる相手（長森など）向け。\n屈強のあと、ダッシュ強（66+強）で拾って空中へ。\nJ強 > 空中ダッシュ > J中 > J強。",
+      "steps": [
+        {
+          "label": "屈中",
+          "move": 205
+        },
+        {
+          "label": "屈強",
+          "move": 206,
+          "hits": 6
+        },
+        {
+          "label": "D強",
+          "move": 232
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "D強",
+          "move": 232
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J強",
+          "move": 209
+        }
+      ]
+    },
+    {
+      "id": "nagamori-08",
+      "title": "弱スラッシュ > IC 始動",
+      "level": "advanced",
+      "start": "x:132,160",
+      "note": "自分が画面端に近い位置から。623+弱 が当たったら IC、空中で J中。\n着地してダッシュ強（66+強）、反対の端まで運ぶ。",
+      "steps": [
+        {
+          "label": "623弱",
+          "move": 250
+        },
+        {
+          "label": "IC（22+強）",
+          "info": true
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "D強",
+          "move": 232
+        },
+        {
+          "label": "J中",
+          "move": 208,
+          "hits": 2
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J弱",
+          "move": 207,
+          "hits": 2
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "J弱",
+          "move": 207
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        }
+      ]
+    },
+    {
+      "id": "nagamori-09",
+      "title": "ト音記号コンボ",
+      "level": "advanced",
+      "start": "x:306,400",
+      "note": "623+弱 > IC から、ダッシュ屈強で浮かせて ♪（214+強、214+中）を置く。\n空中コンボのあと、近中 > 遠中 > 屈強 > 214214+中（ト音記号）。",
+      "steps": [
+        {
+          "label": "623弱",
+          "move": 250
+        },
+        {
+          "label": "IC（22+強）",
+          "info": true
+        },
+        {
+          "label": "J中",
+          "move": 208
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "D屈強",
+          "move": 235
+        },
+        {
+          "label": "214強（♪）",
+          "info": true
+        },
+        {
+          "label": "214中（♪）",
+          "info": true
+        },
+        {
+          "label": "J中",
+          "move": 208,
+          "hits": 2
+        },
+        {
+          "label": "J強",
+          "move": 209
+        },
+        {
+          "label": "近中",
+          "move": 201
+        },
+        {
+          "label": "遠中",
+          "move": 202
+        },
+        {
+          "label": "屈強",
+          "move": 206
+        },
+        {
+          "label": "214214中",
+          "move": 306
+        }
+      ]
+    }
+  ]
+}

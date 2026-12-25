@@ -1,0 +1,736 @@
+#include "netplay/core/panel_hotkey.h"
+#include "netplay/core/ranked_match.h"
+
+#include "logger.h"
+#include "netplay/bridge/session_bridge.h"
+#include "netplay/bridge/netplay_state_export.h"
+#include "ranked/between_sync.h"
+#include "ranked/exit_safe_thread.h"
+#include "ranked/result_gate.h"
+#include "netplay/core/key_ini.h"
+#include "ranked/rank_api.h"
+#include "ranked/udp_bridge.h"
+#include "ranked/mod_updater.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+
+namespace netplay::ranked_match
+{
+namespace
+{
+using netplay::bridge::NetbridgePhase;
+using netplay::bridge::NetbridgeRole;
+
+constexpr uint16_t kRevivalPort = 10800;   // host: the game listens here
+constexpr uint16_t kBridgePort = 10801;    // guest: the game connects here (our local bridge)
+constexpr int kPunchTimeoutMs = 5000;   // direct (hole-punch) attempt; relay after this. Was 12 s, which looked like a hang to the waiting guest
+constexpr int kHostReadyWaitMs = 30000;
+constexpr int kHandshakeTimeoutMs = 90000;
+constexpr int kFinishWaitMs = 20000;
+constexpr int kReadyBroadcastMs = 40000;
+
+enum class State { Idle, Linking, HostWaitListener, Handshake, Playing, Finishing, Done };
+
+struct Driver
+{
+    State state = State::Idle;
+    Params params;
+    ranked::UdpBridge* bridge = nullptr;
+    ranked::ExitSafeThread linker;    // 終了時に待っていなくても、落ちない入れ物（exit_safe_thread.h）
+    std::atomic<int> linkResult{0};   // 0 running, 1 ok, 2 failed
+    std::atomic<bool> autoConfirm{false};
+    uint32_t stateTick = 0;           // GetTickCount at state entry
+    uint32_t lastReadyTick = 0;
+    uint32_t lastStatsTick = 0;       // 診断ログ: 1秒に1回
+    uint32_t readyStartTick = 0;
+    bool connectedEvent = false;
+    bool abortEvent = false;
+    std::string abortReason;
+    std::string abortDetail;
+    std::string linkDetail;
+    int reportedHost = 0;
+    int reportedGuest = 0;
+    uint32_t peerLeftTick = 0;        // 相手が「やめる」を選んで、接続が切れた時刻
+    ranked::BetweenSync between;      // 1本ごとの「続ける／やめる」
+    uint16_t bridgePortBound = 0;
+    uint32_t lastHelloTick = 0;
+    int askRound = 0;                 // リザルト画面が出しだい聞く本数（0 = 無い）
+    uint32_t askTick = 0;
+    uint32_t releaseTick = 0;         // 2人とも「続ける」: リザルト画面を閉じ始めた時刻（0 = していない）
+    uint32_t pressTick = 0;
+    uint32_t finalWaitTick = 0;       // 決着後: リザルト画面が出るのを、待ち始めた時刻
+};
+
+Driver g;
+std::atomic<int> g_pendingPosts{0};
+
+// リザルト画面を残す仕組み。g_gate は、ゲームの入力の更新（ゲームのスレッド）だけが触る。ほかは、写しを見る
+ranked::ResultGate g_gate;
+std::atomic<bool> g_gateArmed{false}, g_gateHeld{false}, g_askOpen{false}, g_releasing{false}, g_previewReleased{false};
+std::atomic<bool> g_finalOpen{false}, g_finalDone{false}, g_finalLost{false}, g_finalHeldSeen{false};
+std::atomic<uint32_t> g_lastNativeFrameTick{0};   // ゲーム自身の更新（入力の更新）が、最後に来た時刻
+std::atomic<bool> g_stallFreeze{false};
+std::atomic<bool> g_soloHold{false};         // 相手が対応していない（ランチャー・古い版）: 対戦が終わったリザルト画面を、この側だけで残す
+std::atomic<int> g_soloFrames{0}, g_lastScreen{-1};
+std::atomic<uint32_t> g_peerGoneTick{0};      // 相手のゲームが居なくなったと、フレームのフックが知らせた時刻（0 = まだ）   // 決着後のリザルト画面を残している / もう戻ってよい
+std::atomic<int> g_gateFrames{0};
+constexpr int kAskFromFrame = 45;     // リザルト画面が出てから、確認を出すまで（勝った側の絵が、出そろってから）
+
+void ClearGate()
+{
+    g_gateArmed = false;
+    g_askOpen = false;
+    g_releasing = false;
+    g_finalOpen = false;
+    g_finalDone = false;
+    g_finalLost = false;
+    g_finalHeldSeen = false;
+    g_peerGoneTick = 0;
+    g_soloHold = false;
+    g_soloFrames = 0;
+    g_stallFreeze = false;
+    netplay::key_ini::MaskLocalInput(false);
+}
+
+uint32_t Now() { return GetTickCount(); }
+
+// Driver は、スレッドと atomic を持つため、代入できない。項目を、ひとつずつ戻す（スレッドは、End() で、すでに待ち終えている）。
+void ResetDriver()
+{
+    g.state = State::Idle;
+    g.params = Params();
+    g.bridge = nullptr;
+    g.linkResult = 0;
+    g.linkDetail.clear();
+    g.autoConfirm = false;
+    g.stateTick = 0;
+    g.lastReadyTick = 0;
+    g.lastStatsTick = 0;
+    g.readyStartTick = 0;
+    g.connectedEvent = false;
+    g.abortEvent = false;
+    g.abortReason.clear();
+    g.abortDetail.clear();
+    g.reportedHost = 0;
+    g.reportedGuest = 0;
+    g.between.Reset();
+    g.peerLeftTick = 0;
+    g.bridgePortBound = 0;
+    g.lastHelloTick = 0;
+    g.askRound = 0;
+    g.askTick = 0;
+    g.releaseTick = 0;
+    g.pressTick = 0;
+    g.finalWaitTick = 0;
+    ClearGate();
+}
+
+void SetState(State s)
+{
+    g.state = s;
+    g.stateTick = Now();
+}
+
+void JoinLinker()
+{
+    if (g.linker.joinable()) { g.linker.join(); }
+}
+
+void RaiseAbort(const char* reason, const char* log)
+{
+    mod::Log("ranked_match: abort (%s) reason=%s", log, reason);
+    g.abortEvent = true;
+    g.abortReason = reason;
+    g.abortDetail = log;
+    SetState(State::Done);
+}
+
+// この DLL の版（ファイルの SHA-256 の先頭12桁）。相手へ伝えて、互いのログに残す（「相手の PC が、どの版か」を、あとで確かめられるように）
+std::string g_selfBuild;
+std::atomic<bool> g_selfBuildReady{false}, g_peerBuildLogged{false};
+
+void ComputeSelfBuild()
+{
+    if (g_selfBuildReady.load()) { return; }
+    std::string tag;
+    HMODULE self = nullptr;
+    wchar_t path[MAX_PATH] = {};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ComputeSelfBuild), &self)
+        && GetModuleFileNameW(self, path, MAX_PATH) > 0)
+    {
+        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            std::string data;
+            char buf[65536];
+            DWORD n = 0;
+            while (ReadFile(f, buf, sizeof(buf), &n, nullptr) && n > 0 && data.size() < 128u * 1024u * 1024u) { data.append(buf, n); }
+            CloseHandle(f);
+            if (!data.empty()) { tag = ranked::modupdate::Sha256Hex(data).substr(0, 12); }
+        }
+    }
+    g_selfBuild = tag;
+    g_selfBuildReady = true;
+    mod::Log("ranked_match: this build = %s", tag.empty() ? "(unknown)" : tag.c_str());
+}
+
+void LinkWorker()
+{
+    ComputeSelfBuild();   // ワーカーのスレッドで（ファイルを読むので、ゲームのスレッドでは、しない）
+    g_peerBuildLogged = false;
+    const bool host = g.params.role == "host";
+    std::string err;
+    uint16_t bound = 0;
+    if (!g.bridge->StartLocal(host, kRevivalPort, kBridgePort, &bound, &err))
+    {
+        mod::Log("ranked_match: local bridge failed: %s", err.c_str());
+        g.linkDetail = "local_bridge_failed";
+        g.linkResult = 2;
+        return;
+    }
+    g.bridgePortBound = bound;
+    ranked::UdpAddr peer;
+    const bool havePeer = !g.params.peerHost.empty() && g.params.peerPort > 0;
+    if (havePeer) { peer = {g.params.peerHost, static_cast<uint16_t>(g.params.peerPort)}; }
+    const ranked::UdpAddr server{g.params.udpHost, static_cast<uint16_t>(g.params.udpPort)};
+    const DWORD linkStartMs = GetTickCount();
+    mod::Log("ranked_match: linking as %s (peer endpoint %s, forceRelay=%d)", host ? "host" : "guest", havePeer ? "known" : "unknown", g.params.forceRelay ? 1 : 0);
+    const ranked::RouteKind route = g.bridge->ConnectPeer(havePeer ? &peer : nullptr, server, g.params.relayKey,
+        kPunchTimeoutMs, g.params.forceRelay);
+    mod::Log("ranked_match: route=%s after %lu ms", route == ranked::RouteKind::Direct ? "direct" : route == ranked::RouteKind::Relay ? "relay" : "failed",
+        static_cast<unsigned long>(GetTickCount() - linkStartMs));
+    if (route == ranked::RouteKind::Failed)
+    {
+        // 中継の登録に、サーバーから返事（K）が来なかった。受け取ったパケットの数（ctl=）が0なら、サーバーからは何も届いていない。
+        mod::Log("ranked_match: link failed - %s", g.bridge->DescribeStats().c_str());
+        g.linkDetail = host ? "link_failed_host" : "link_failed_guest";
+        g.linkResult = 2;
+        return;
+    }
+    if (!host)
+    {
+        // The guest connects to the game only after the host's game is listening (connecting earlier times out).
+        const bool ready = g.bridge->WaitReady(35000);
+        mod::Log("ranked_match: host ready signal=%d", ready ? 1 : 0);
+    }
+    g.linkResult = 1;
+}
+
+// エンジン内のキャラID → サーバーに送るキャラ名（バトルログの表記）。分からなければ空
+std::string CharNameForEngineId(uint8_t id)
+{
+    switch (id)
+    {
+    case 0:  return "Rumi";
+    case 1:  return "Ayu";
+    case 2:  return "Mai";
+    case 3:  return "Makoto";
+    case 4:  return "Akane";
+    case 5:  return "Mayu";
+    case 6:  return "Nagamori";
+    case 7:  return "Misaki";
+    case 8:  return "Shiori";
+    case 9:  return "Sayuri";
+    case 10: return "Nayuki (Sleepy)";
+    case 11: return "Mio";
+    case 12: return "Doppel";
+    case 13: return "Kaori";
+    case 14: return "Ikumi";
+    case 15: return "Mishio";
+    case 16: return "Akiko";
+    case 17: return "Nayuki (Awake)";
+    case 18: return "Unknown";
+    case 19: return "Kanna";
+    case 20: return "Kano";
+    case 21: return "Minagi";
+    case 22: return "Nayuki (Sleepy)";
+    case 23: return "Misuzu";
+    default: return std::string();
+    }
+}
+
+void PostGame(std::string serverUrl, std::string token, std::string matchId, int gameNo, std::string winner)
+{
+    uint8_t p1 = 0xFF, p2 = 0xFF;
+    netplay::bridge::state_export::GetLastLockedCharIds(&p1, &p2);   // P1 = ホスト、P2 = ゲスト
+    const std::string hostChar = CharNameForEngineId(p1), guestChar = CharNameForEngineId(p2);
+    mod::Log("ranked_match: game %d chars host=%u guest=%u", gameNo, static_cast<unsigned>(p1), static_cast<unsigned>(p2));
+    ++g_pendingPosts;
+    std::thread([=]()
+    {
+        std::string err;
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            if (ranked::PostGameResult(serverUrl, token, matchId, gameNo, winner, &err, hostChar, guestChar))
+            {
+                mod::Log("ranked_match: reported game %d winner=%s", gameNo, winner.c_str());
+                --g_pendingPosts;
+                return;
+            }
+            Sleep(1500 * (attempt + 1));
+        }
+        mod::Log("ranked_match: report failed game %d: %s", gameNo, err.c_str());
+        --g_pendingPosts;
+    }).detach();
+}
+}
+
+void Begin(ranked::UdpBridge* bridge, const Params& params)
+{
+    End("begin");
+    ResetDriver();
+    g.params = params;
+    g.bridge = bridge;
+    mod::Log("ranked_match: begin role=%s peer=%s", params.role.c_str(), params.peerHost.empty() ? "none" : "given");
+    SetState(State::Linking);
+    g.linker = std::thread(LinkWorker);
+}
+
+bool Active()
+{
+    return g.state != State::Idle && g.state != State::Done;
+}
+
+bool BetweenGames()
+{
+    return g.state == State::Playing && g.between.IsOpen();
+}
+
+int BetweenRound() { return g.between.Round(); }
+int BetweenSecondsLeft() { return BetweenGames() ? g.between.SecondsLeft(Now()) : 0; }
+int BetweenMsLeft() { return BetweenGames() ? g.between.MsLeft(Now()) : 0; }
+int GamesToWin() { static const int n = netplay::panel_hotkey::LoadGamesToWin(); return n; }
+int BetweenMine() { return g.between.Mine(); }
+int BetweenPeer() { return g.between.Peer(); }
+int BetweenSinceMineMs() { return static_cast<int>(g.between.SinceMineMs(Now())); }
+bool ResultsPosted() { return g_pendingPosts.load() == 0; }
+
+bool ResultFrame(int screen, bool preview, bool nativeFrame)
+{
+    g_lastScreen = screen;
+    if (nativeFrame) { const uint32_t t = Now(); g_lastNativeFrameTick = t == 0 ? 1 : t; }
+    const bool was = g_gate.Held();
+    bool clear = g_gate.OnFrame(screen, preview || g_gateArmed.load());
+    bool held = g_gate.Held();
+    if (held && !was) { g_previewReleased = false; }
+    int frames = held ? g_gate.Frames() : 0;
+    if (!preview && !held && screen == ranked::ResultGate::kResultScreen)
+    {
+        // 相手が対応していない: リザルト画面は、ボタンひとつで、2フレームで閉じることがある。決着を、その場で確かめる（100ms ごとの進行を、待たない）
+        if (g.state == State::Playing && !g_soloHold.load()) { Tick(); }
+        if (!g_soloHold.load() && !g_gateArmed.load() && g.state == State::Finishing && g_finalOpen.load() && !g_finalDone.load())
+        {
+            g_soloHold = true;   // 対戦が終わっていて、相手が対応していない: この側だけで、リザルト画面を残す
+            g_soloFrames = 0;
+            mod::Log("ranked_match: opponent without result-screen support - holding the result screen on this side only");
+        }
+        if (g_soloHold.load())
+        {
+            held = true;
+            clear = true;   // この側だけ、ボタンを無視する（対戦は終わっている）
+            frames = g_soloFrames.fetch_add(1) + 1;
+        }
+    }
+    g_gateHeld = held;
+    g_gateFrames = frames;
+    // この PC の入力を止める: リザルト画面の始めと、答えを待つ間（決着後のカードも含む）
+    const bool asking = g_askOpen.load() || g_finalOpen.load() || g_releasing.load() || (preview && held && !g_previewReleased.load());
+    netplay::key_ini::MaskLocalInput(g_gate.InGuard() || asking);
+    return clear;
+}
+
+bool ResultHeld() { return g_gateHeld.load() && g_gateFrames.load() >= kAskFromFrame; }
+bool HoldResultScreen()
+{
+    return (g_gateHeld.load() || g_soloHold.load()) && !g_finalDone.load() && (g.state == State::Playing || (g.state == State::Finishing && g_finalOpen.load()));
+}
+bool ResultScreenOn() { return g_gateHeld.load(); }
+bool FinalLost() { return g_finalLost.load(); }
+// 対戦が終わって、最後のカード（「対戦をやめる」だけ）が出ているとき: 勝った側の絵が出そろったら、この側のゲームの更新を、自分から止める。
+// 相手のゲームが、合図なしに止まる（ランチャーが、決着後に自分のゲームを一時停止する・相手の PC が固まる）と、こちらのゲームの更新は、
+// 相手の入力待ちで止まり、カードの描画も操作も、一緒に止まってしまう。対戦は終わっているので、先に自分から止めて、自前の描画と入力に切り替える。
+// ただし、ゲームが動いている間は、止めない（先に止めると、こんどは相手側の更新が、こちらの入力待ちで止まる）。
+// 最後のカードが出ていて、ゲーム自身の更新が 0.7 秒来ていない（＝相手待ちで止まった）ときだけ、止める。一度止めたら、対戦が終わるまで、そのまま。
+bool SoloFreezeNow()
+{
+    if (g.state != State::Finishing || !g_finalOpen.load() || g_finalDone.load()) { return false; }
+    if (g_stallFreeze.load()) { return true; }
+    const uint32_t last = g_lastNativeFrameTick.load();
+    if (last != 0 && Now() - last >= 700u)
+    {
+        g_stallFreeze = true;
+        mod::Log("ranked_match: the game update has stalled with the final card up (opponent silent) - this side takes over drawing and input");
+        return true;
+    }
+    return false;
+}
+void NotePeerGone()
+{
+    if (g_peerGoneTick.load() == 0) { const uint32_t t = Now(); g_peerGoneTick = t == 0 ? 1 : t; mod::Log("ranked_match: the opponent's game is gone - the result screen is held"); }
+}
+void ServerEnded()
+{
+    if (g.state != State::Playing) { return; }
+    if (!g_gateHeld.load())
+    {
+        if (g_lastScreen.load() != ranked::ResultGate::kResultScreen) { return; }   // リザルト画面にいない（対戦の途中など）: これまでどおり、すぐ戻る
+        g_soloHold = true;   // 相手が対応していないが、いまリザルト画面: この側だけで残す
+        g_soloFrames = 0;
+        mod::Log("ranked_match: opponent without result-screen support - holding it on this side only");
+    }
+    mod::Log("ranked_match: the server ended the match (%d-%d) - keeping the result screen with the final card", g.reportedHost, g.reportedGuest);
+    g.between.Reset();
+    g.askRound = 0;
+    g_askOpen = false;
+    g_releasing = false;
+    g_finalDone = false;
+    g_finalOpen = true;
+    SetState(State::Finishing);
+}
+bool FinalOpen() { return g.state == State::Finishing && g_finalOpen.load() && !g_finalDone.load(); }
+void FinalLeave() { g_finalDone = true; }
+bool PreviewReleased() { return g_previewReleased.load(); }
+void ReleasePreview()
+{
+    g_previewReleased = true;
+    netplay::key_ini::PressLocalConfirm(60);
+}
+
+void BetweenChoose(bool quit)
+{
+    g.between.Choose(quit ? ranked::kBetweenQuit : ranked::kBetweenContinue, Now());
+}
+
+void BetweenScore(int* mine, int* theirs)
+{
+    const bool host = g.params.role == "host";
+    if (mine != nullptr) { *mine = host ? g.reportedHost : g.reportedGuest; }
+    if (theirs != nullptr) { *theirs = host ? g.reportedGuest : g.reportedHost; }
+}
+
+bool NeedsNetplayMenu()
+{
+    return g.state == State::HostWaitListener || g.state == State::Handshake;
+}
+
+bool AutoConfirmDelay()
+{
+    return g.autoConfirm.load();
+}
+
+Event Poll(std::string* abortReason, std::string* abortDetail)
+{
+    if (g.abortEvent)
+    {
+        g.abortEvent = false;
+        if (abortReason != nullptr) { *abortReason = g.abortReason; }
+        if (abortDetail != nullptr) { *abortDetail = g.abortDetail; }
+        return Event::Abort;
+    }
+    if (g.connectedEvent)
+    {
+        g.connectedEvent = false;
+        return Event::Connected;
+    }
+    return Event::None;
+}
+
+void Tick()
+{
+    if (g.state == State::Idle || g.state == State::Done) { return; }
+    const uint32_t now = Now();
+    const bool host = g.params.role == "host";
+
+    switch (g.state)
+    {
+    case State::Linking:
+    {
+        const int r = g.linkResult.load();
+        if (r == 0) { return; }
+        JoinLinker();
+        if (r == 2) { RaiseAbort("self", g.linkDetail.empty() ? "link_failed" : g.linkDetail.c_str()); return; }
+        const bool started = host
+            ? netplay::bridge::StartSession(NetbridgeRole::Host, kRevivalPort, "", g.params.nickname.c_str())
+            : netplay::bridge::StartSession(NetbridgeRole::Join, kBridgePort, ranked::kGuestBridgeHost, g.params.nickname.c_str());
+        if (!started)
+        {
+            const auto st = netplay::bridge::GetStatus();
+            mod::Log("ranked_match: StartSession failed: %s", st.errorMsg);
+            RaiseAbort("self", "start_session_failed");
+            return;
+        }
+        if (host) { SetState(State::HostWaitListener); }
+        else { SetState(State::Handshake); }
+        return;
+    }
+    case State::HostWaitListener:
+    {
+        netplay::bridge::HostListenerObservation obs = {};
+        const bool listening = netplay::bridge::GetHostListenerObservation(&obs)
+            && obs.available && obs.processMatches && obs.portMatches;
+        if (listening)
+        {
+            mod::Log("ranked_match: host game is listening");
+            g.readyStartTick = now;
+            g.lastReadyTick = 0;
+            SetState(State::Handshake);
+        }
+        else if (now - g.stateTick > static_cast<uint32_t>(kHostReadyWaitMs))
+        {
+            RaiseAbort("self", "host_listener_timeout");
+        }
+        return;
+    }
+    case State::Handshake:
+    {
+        if (host && g.readyStartTick != 0 && now - g.readyStartTick < static_cast<uint32_t>(kReadyBroadcastMs)
+            && now - g.lastReadyTick >= 500u)
+        {
+            g.lastReadyTick = now;
+            g.bridge->SendReady();   // UDP can drop: repeat until the guest connects
+        }
+        const auto st = netplay::bridge::GetStatus();
+        if (now - g.lastStatsTick >= 1000u && g.bridge != nullptr)
+        {
+            g.lastStatsTick = now;
+            mod::Log("ranked_match: hs t=%ums phase=%d prompt=%d served=%d | udp %s",
+                static_cast<unsigned>(now - g.stateTick), static_cast<int>(st.phase),
+                static_cast<int>(st.delayPromptSerial), static_cast<int>(st.delayPromptServedSerial),
+                g.bridge->DescribeStats().c_str());
+        }
+        if (st.delayPromptSerial > 0 && st.delayPromptSerial != st.delayPromptServedSerial)
+        {
+            g.autoConfirm = true;
+        }
+        const auto phase = static_cast<NetbridgePhase>(st.phase);
+        if (phase == NetbridgePhase::Connected)
+        {
+            mod::Log("ranked_match: connected");
+            g.autoConfirm = false;
+            g.connectedEvent = true;
+            SetState(State::Playing);
+        }
+        else if (phase == NetbridgePhase::Failed || phase == NetbridgePhase::SessionEnded)
+        {
+            RaiseAbort("self", "handshake_failed");
+        }
+        else if (now - g.stateTick > static_cast<uint32_t>(kHandshakeTimeoutMs))
+        {
+            RaiseAbort("self", "handshake_timeout");
+        }
+        return;
+    }
+    case State::Playing:
+    {
+        const auto st = netplay::bridge::GetStatus();
+        if (now - g.lastStatsTick >= 3000u)
+        {
+            g.lastStatsTick = now;
+            mod::Log("ranked_match: playing phase=%d scoresValid=%d p1=%d p2=%d reported=%d/%d",
+                static_cast<int>(st.phase), static_cast<int>(st.sessionScoresValid),
+                static_cast<int>(st.sessionP1Wins), static_cast<int>(st.sessionP2Wins), g.reportedHost, g.reportedGuest);
+        }
+        if (st.sessionScoresValid != 0)
+        {
+            const int p1 = st.sessionP1Wins;   // P1 is the host
+            const int p2 = st.sessionP2Wins;
+            const int reportedBefore = g.reportedHost + g.reportedGuest;
+            while (g.reportedHost < p1 && g.reportedHost + g.reportedGuest < 3)
+            {
+                ++g.reportedHost;
+                PostGame(g.params.serverUrl, g.params.token, g.params.matchId, g.reportedHost + g.reportedGuest, "host");
+            }
+            while (g.reportedGuest < p2 && g.reportedHost + g.reportedGuest < 3)
+            {
+                ++g.reportedGuest;
+                PostGame(g.params.serverUrl, g.params.token, g.params.matchId, g.reportedHost + g.reportedGuest, "guest");
+            }
+            const int winsNeeded = GamesToWin();   // 既定 2。テスト用に ini で 1 にできる
+            if (g.reportedHost >= winsNeeded || g.reportedGuest >= winsNeeded)
+            {
+                g.between.Reset();
+                g_askOpen = false;
+                g_finalDone = false;
+                // 決着後のカードは、必ず出す。勝ち数が、リザルト画面より先に変わる PC もあるので、画面が出るのを待つ（Finishing の中で、6 秒まで）。
+                // 相手が対応していないとき（ランチャー・古い版）は、リザルト画面が出たところで、この側だけで残す（ResultFrame）
+                g_finalOpen = true;
+                g_finalHeldSeen = g_gateHeld.load();
+                mod::Log("ranked_match: decided (%d-%d) - final card (result screen held=%d armed=%d)", g.reportedHost, g.reportedGuest, g_gateHeld.load() ? 1 : 0, g_gateArmed.load() ? 1 : 0);
+                SetState(State::Finishing);   // match.result arrives from the server; End() is called by the caller then
+                return;
+            }
+            if (g.reportedHost + g.reportedGuest > reportedBefore)
+            {
+                g.askRound = g.reportedHost + g.reportedGuest;   // 1本が終わって、試合は続く: リザルト画面で、「続ける／やめる」を聞く
+                g.askTick = now;
+                mod::Log("ranked_match: game finished (%d-%d) - opponent support=%d result screen held=%d", g.reportedHost, g.reportedGuest,
+                    g.bridge != nullptr ? g.bridge->PeerHello() : -1, g_gateHeld.load() ? 1 : 0);
+            }
+        }
+        if (g.bridge != nullptr)
+        {
+            if (now - g.lastHelloTick >= 1000u)
+            {
+                g.lastHelloTick = now;
+                g.bridge->SendHello(g.bridge->PeerHello() > 0);
+                if (g_selfBuildReady.load()) { g.bridge->SendBuild(g_selfBuild); }
+                if (!g_peerBuildLogged.load())
+                {
+                    const std::string peer = g.bridge->PeerBuild();
+                    if (!peer.empty())
+                    {
+                        g_peerBuildLogged = true;
+                        mod::Log("ranked_match: opponent build = %s (this build = %s)%s", peer.c_str(), g_selfBuild.c_str(), peer == g_selfBuild ? "" : " - DIFFERENT");
+                    }
+                }
+            }
+            // 2台とも対応していると、互いに分かっているときだけ、リザルト画面を残す（片方だけが残すと、対戦の同期が崩れる）
+            if (!g_gateArmed.load() && g.bridge->PeerHello() == 2)
+            {
+                g_gateArmed = true;
+                mod::Log("ranked_match: both sides can hold the result screen");
+            }
+            if (g.askRound != 0)
+            {
+                if (ResultHeld())
+                {
+                    g.between.Open(g.askRound, now);
+                    g.askRound = 0;
+                    mod::Log("ranked_match: asking continue / quit on the result screen");
+                }
+                else if (!g_gateArmed.load() && now - g.askTick > 1000u)
+                {
+                    g.askRound = 0;   // 相手が対応していない（ランチャー・古い版）: リザルト画面を残せない。聞かずに、これまでどおり進む
+                    mod::Log("ranked_match: the opponent cannot hold the result screen - not asking");
+                }
+                else if (now - g.askTick > 15000u)
+                {
+                    // 対応している相手: 勝ち数は、リザルト画面が出る前（勝ちポーズの間）に変わることがある。PC によって、1秒以上あく。
+                    // 画面が出るまで待つ（以前は 1 秒であきらめていて、片方の PC だけ、確認が出なかった）。15 秒たっても出なければ、あきらめる
+                    g.askRound = 0;
+                    mod::Log("ranked_match: the result screen did not come within 15 s - not asking");
+                }
+            }
+            const bool wasOpen = g.between.IsOpen();
+            const int peerBefore = g.between.Peer();
+            int peerRound = 0, peerChoice = 0;
+            g.bridge->PeerChoice(&peerRound, &peerChoice);
+            g.between.Step(now, peerRound, peerChoice);
+            if (g.between.TakeSend(now)) { g.bridge->SendChoice(g.between.Round(), g.between.Mine()); }
+            if (g.between.Peer() != peerBefore) { mod::Log("ranked_match: between games - opponent state %d", static_cast<int>(g.between.Peer())); }
+            if (wasOpen && !g.between.IsOpen())
+            {
+                mod::Log("ranked_match: between games - go on (opponent state %d)", static_cast<int>(g.between.Peer()));
+                g.releaseTick = now == 0 ? 1 : now;
+                g.pressTick = 0;
+                g_releasing = true;
+            }
+            g_askOpen = g.between.IsOpen();
+            if (g_releasing.load())
+            {
+                // リザルト画面を閉じる: 攻撃ボタンを1回押したことにする。この入力は通信に乗るので、2台は、同じフレームで次へ進む。
+                // 押すのはホストだけ（2人が押すと、遅れて届いたほうが、次の画面で効いてしまう）。閉じないときだけ、ゲストも押す
+                const uint32_t since = now - g.releaseTick;
+                const uint32_t first = g.params.role == "host" ? 0u : 2000u;
+                if (!g_gateHeld.load()) { g_releasing = false; }
+                else if (since > 10000u)
+                {
+                    g_releasing = false;   // 閉じられない: 入力を戻す（手で閉じられる）
+                    mod::Log("ranked_match: the result screen did not close - input given back");
+                }
+                else if (since >= first && (g.pressTick == 0 || now - g.pressTick >= 3000u))
+                {
+                    g.pressTick = now == 0 ? 1 : now;
+                    netplay::key_ini::PressLocalConfirm(60);
+                }
+            }
+        }
+        const auto phase = static_cast<NetbridgePhase>(st.phase);
+        if (phase == NetbridgePhase::Failed || phase == NetbridgePhase::SessionEnded || phase == NetbridgePhase::Idle || g_peerGoneTick.load() != 0)
+        {
+            // リザルト画面にいる間に、相手が居なくなった: 相手が「やめる」を選んだあとなら、正常な終わり方。サーバーの知らせ（結果）を、少し待つ。
+            // 来なければ、接続が切れたものとして、サーバーへ中断を伝え、画面は「対戦をやめる」を押すまで残す
+            if (g_gateHeld.load())
+            {
+                if (g.peerLeftTick == 0) { g.peerLeftTick = now == 0 ? 1 : now; }
+                if (now - g.peerLeftTick < 5000u) { return; }
+                mod::Log("ranked_match: no result after the opponent was gone - connection lost, keeping the result screen");
+                g.between.Reset();
+                g.askRound = 0;
+                g_askOpen = false;
+                g_releasing = false;
+                g_finalLost = true;
+                g_finalDone = false;
+                g_finalOpen = true;
+                g.abortEvent = true;
+                g.abortReason = "self";
+                g.abortDetail = "session_ended";
+                SetState(State::Finishing);
+                return;
+            }
+            RaiseAbort("self", "session_ended");
+        }
+        return;
+    }
+    case State::Finishing:
+        if (FinalOpen())
+        {
+            // 「対戦をやめる」を押すまで、戻らない。ゲームがリザルト画面を離れたとき（相手が抜けて、接続の後始末で戻されたなど）だけ、こちらも終える
+            if (g_gateHeld.load()) { g_finalHeldSeen = true; g.finalWaitTick = now; }
+            else if (g_finalHeldSeen.load())
+            {
+                mod::Log("ranked_match: the result screen is gone - leaving the final card");
+                g_finalDone = true;
+            }
+            else
+            {
+                // まだリザルト画面が出ていない: 少し待つ。出なければ、あきらめて戻る
+                if (g.finalWaitTick == 0) { g.finalWaitTick = now == 0 ? 1 : now; }
+                if (now - g.finalWaitTick > 6000u)
+                {
+                    mod::Log("ranked_match: the result screen did not come - leaving without the final card");
+                    g_finalDone = true;
+                }
+            }
+            g.stateTick = now;   // 結果を待つ時間は、カードを閉じてから数える
+            return;
+        }
+        if (now - g.stateTick > static_cast<uint32_t>(kFinishWaitMs)) { RaiseAbort("self", "no_result"); }
+        return;
+    default:
+        return;
+    }
+}
+
+void End(const char* why, bool cancelSession)
+{
+    if (g.state == State::Idle) { return; }
+    mod::Log("ranked_match: end (%s)", why != nullptr ? why : "");
+    if (g.bridge != nullptr && g.state != State::Linking)
+    {
+        mod::Log("ranked_match: final udp %s", g.bridge->DescribeStats().c_str());
+    }
+    g.autoConfirm = false;
+    g.between.Reset();
+    if (g.linker.joinable() && g.linkResult.load() == 0 && g.bridge != nullptr)
+    {
+        g.bridge->Cancel();   // ConnectPeer / WaitReady return promptly
+    }
+    ClearGate();
+    JoinLinker();
+    const bool hadSession = g.state != State::Linking;
+    SetState(State::Idle);
+    g.abortEvent = false;
+    g.connectedEvent = false;
+    if (hadSession && cancelSession)
+    {
+        netplay::bridge::CancelSession("ranked_match_end");
+    }
+}
+}

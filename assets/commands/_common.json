@@ -1,0 +1,104 @@
+{
+ "character": "_common",
+ "name_ja": "共通システム",
+ "draft": true,
+ "_note": "draft = 公開されている資料から写したままで、実機では確かめていない。確かめたら draft を外す。",
+ "sections": [
+  {
+   "title": "移動",
+   "moves": [
+    {
+     "name": "ダッシュ",
+     "input": "66",
+     "note": "性能はキャラごとに違う"
+    },
+    {
+     "name": "バックダッシュ",
+     "input": "44",
+     "note": ""
+    },
+    {
+     "name": "ジャンプ",
+     "input": "8",
+     "note": "7=後ろ・9=前"
+    },
+    {
+     "name": "二段ジャンプ",
+     "input": "j.7/8/9",
+     "note": "空中でもう一度"
+    },
+    {
+     "name": "空中ダッシュ",
+     "input": "j.66",
+     "note": ""
+    },
+    {
+     "name": "空中バックダッシュ",
+     "input": "j.44",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "title": "投げ・防御",
+   "moves": [
+    {
+     "name": "投げ",
+     "input": "4+C/6+C",
+     "note": "密着時。ガード不能"
+    },
+    {
+     "name": "空中投げ",
+     "input": "j.6+C",
+     "note": "密着時・空中の相手に"
+    },
+    {
+     "name": "リコイルガード（上段）",
+     "input": "4",
+     "note": "攻撃が当たる直前に入力"
+    },
+    {
+     "name": "リコイルガード（下段）",
+     "input": "1",
+     "note": "攻撃が当たる直前に入力"
+    },
+    {
+     "name": "空中受け身",
+     "input": "4/6+A/B/C/S",
+     "note": "ジャンプ連続ヒットのゲージが消えた後"
+    }
+   ]
+  },
+  {
+   "title": "ゲージ",
+   "moves": [
+    {
+     "name": "インスタントチャージ（IC）",
+     "input": "22+C",
+     "note": "RFゲージが赤か青のとき"
+    },
+    {
+     "name": "RF必殺技",
+     "input": "必殺技のコマンド+C",
+     "note": "RFゲージを使う"
+    },
+    {
+     "name": "エタニティスペシャル",
+     "input": "各技のコマンド+A/B/C",
+     "note": "A=Lv1 B=Lv2 C=Lv3"
+    },
+    {
+     "name": "ファイナルメモリー",
+     "input": "キャラごとに違う",
+     "note": "体力3333以下・SP3本"
+    }
+   ]
+  }
+ ],
+ "sources": [
+  "https://wiki.gbl.gg/w/Eternal_Fighter_Zero/Controls",
+  "https://wiki.gbl.gg/w/Eternal_Fighter_Zero/Game_Mechanics",
+  "https://kitchen.realotakuheroes.com/games/efz_other.htm"
+ ],
+ "gaps": "Mizuumi wiki read via web.archive.org. Not confirmed by any source: guard cancel, a separate high jump. Throw is 4/6+C when close, but Kanna cannot throw and a few characters differ. In the ゲージ section the Lv1/2/3 ES rows, the RF row and the FM row use words in place of an exact input, so show them as text, not parsed. IC needs the RF gauge in red or light blue. Recoil counter and air recovery inputs are summarised from the Game Mechanics page."
+}

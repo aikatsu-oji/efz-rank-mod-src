@@ -1,0 +1,77 @@
+{
+ "character": "mizukab",
+ "name_ja": "UNKNOWN",
+ "source": "ゲーム付属のコマンド表（画像）を書き写したもの。実機での確認は、まだ。",
+ "sections": [
+  {
+   "title": "特殊技",
+   "moves": [
+    {
+     "name": "とんでって",
+     "input": "j.6+C"
+    },
+    {
+     "name": "飛行",
+     "input": "S"
+    }
+   ]
+  },
+  {
+   "title": "必殺技",
+   "moves": [
+    {
+     "name": "まどのそと",
+     "input": "236+A/B/C",
+     "note": "空中可・同コマンドで追加入力可"
+    },
+    {
+     "name": "くずれるせかい",
+     "input": "623+A/B/C"
+    },
+    {
+     "name": "あるじ？ぬし？",
+     "input": "214+A/B/C"
+    },
+    {
+     "name": "かくれんぼ",
+     "input": "421+A/B/C",
+     "note": "空中可"
+    },
+    {
+     "name": "おもちゃのないふ",
+     "input": "41236+A/B/C"
+    }
+   ]
+  },
+  {
+   "title": "エタニティスペシャル",
+   "moves": [
+    {
+     "name": "だいいどう",
+     "input": "236236+A/B",
+     "note": "SP1"
+    },
+    {
+     "name": "たいよう",
+     "input": "j.236236+A/B/C",
+     "note": "SP1〜3"
+    },
+    {
+     "name": "たるのなか",
+     "input": "463214+A/B/C",
+     "note": "SP1〜3"
+    }
+   ]
+  },
+  {
+   "title": "ファイナルメモリー",
+   "moves": [
+    {
+     "name": "たきのぼり",
+     "input": "C B 6 A A",
+     "note": "体力点滅時・SP3"
+    }
+   ]
+  }
+ ]
+}

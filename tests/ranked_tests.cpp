@@ -1,0 +1,1042 @@
+// ランク機能のオフライン試験（通信なし）。JSON の読み取りと、サーバー応答の解析、設定の読み取り。
+#include "ranked/mod_updater.h"
+#include "ranked/json_lite.h"
+#include "ranked/rank_api.h"
+#include "ranked/titles.h"
+#include "ranked/rank_config.h"
+#include "ranked/ws_client.h"
+#include "mod_version.h"
+#include "ranked/ranked_session.h"
+#include "ranked/result_gate.h"
+#include "ranked/exit_safe_thread.h"
+#include "ranked/between_sync.h"
+#include "ranked/news.h"
+#include "ranked/udp_bridge.h"
+#include "netplay/core/tls_http_client.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+static int g_fail = 0;
+#define CHECK(cond) do { if (!(cond)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
+
+using namespace ranked;
+
+static void TestJson()
+{
+    json::Value v;
+    CHECK(json::Parse("{\"a\":1,\"b\":[true,false,null],\"c\":\"x\\u3042\\n\",\"d\":{\"e\":-2.5e1}}", &v));
+    CHECK(v.IsObject());
+    CHECK(v.NumberOr("a") == 1.0);
+    CHECK(v.StringOr("c") == "x\xE3\x81\x82\n");          // あ（\u3042）
+    CHECK(v.Find("b") != nullptr && v.Find("b")->array.size() == 3);
+    CHECK(v.Find("b")->array[0].boolean && !v.Find("b")->array[1].boolean);
+    CHECK(v.Find("d")->NumberOr("e") == -25.0);
+    CHECK(v.StringOr("missing", "fb") == "fb");
+    CHECK(json::Parse("\xEF\xBB\xBF{\"k\":\"v\"}", &v) && v.StringOr("k") == "v");   // BOM
+    CHECK(json::Parse("\"\\ud83d\\ude00\"", &v) && v.string == "\xF0\x9F\x98\x80");   // 代用対
+    CHECK(json::Parse("  [ ]  ", &v) && v.IsArray() && v.array.empty());
+
+    // 不正な入力は、失敗する（落ちない）
+    const char* bad[] = {"", "{", "{\"a\"}", "{\"a\":}", "[1,]", "{\"a\":1,}", "\"\\x\"", "\"\\ud800\"", "tru", "01x", "{\"a\":1} x", "\"abc", "-", "[", "nul"};
+    for (const char* b : bad) { json::Value t; CHECK(!json::Parse(b, &t)); }
+    // 深すぎる入れ子は拒否（スタックを使い果たさない）
+    std::string deep(200, '[');
+    json::Value t;
+    CHECK(!json::Parse(deep, &t));
+    deep += std::string(200, ']');
+    CHECK(!json::Parse(deep, &t));
+}
+
+static void TestStats()
+{
+    ServerStats s;
+    CHECK(ParseStats("{\"online\":3,\"queue\":{\"ranked\":1,\"free\":2},\"matches\":4,\"lobby\":{\"users\":5,\"global\":5},"
+                     "\"maintenance\":null,\"notice\":null,\"totals\":{\"players\":27,\"matches\":130,\"played\":55,\"games\":134,\"done24h\":19}}", &s));
+    CHECK(s.ok && s.online == 3 && s.queueRanked == 1 && s.queueFree == 2 && s.matches == 4 && s.lobbyUsers == 5);
+    CHECK(s.playersTotal == 27 && s.done24h == 19 && !s.maintenance && s.notice.empty());
+    CHECK(ParseStats("{\"online\":0,\"queue\":{\"ranked\":0,\"free\":0},\"matches\":0,\"maintenance\":{\"on\":true,\"message\":\"M\"},\"notice\":{\"message\":\"N\"}}", &s));
+    CHECK(s.maintenance && s.maintenanceMessage == "M" && s.notice == "N");
+    CHECK(!ParseStats("[]", &s));
+    CHECK(!ParseStats("not json", &s));
+}
+
+static void TestLeaderboardAndProfile()
+{
+    std::vector<LeaderRow> rows;
+    const std::string body =
+        "[{\"position\":1,\"id\":\"i1\",\"name\":\"\xE3\x83\x99\xE3\x83\x86\",\"placement\":false,\"placementGamesLeft\":0,"
+        "\"rank\":{\"tier\":11,\"name\":\"\xE4\xBA\x8C\xE6\xAE\xB5\",\"points\":81},\"games\":25,\"free\":{\"games\":13,\"wins\":13},\"bannedUntil\":null},"
+        "{\"position\":2,\"id\":\"i2\",\"name\":\"new\",\"placement\":true,\"placementGamesLeft\":3,\"rank\":null,\"games\":2,\"free\":{\"games\":0,\"wins\":0},\"bannedUntil\":null}]";
+    CHECK(ParseLeaderboard(body, &rows));
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].position == 1 && rows[0].rank.hasRank && rows[0].rank.tier == 11 && rows[0].rank.points == 81);
+    CHECK(rows[0].rank.tierName == "\xE4\xBA\x8C\xE6\xAE\xB5" && rows[0].rank.freeWins == 13);
+    CHECK(rows[1].rank.placement && !rows[1].rank.hasRank && rows[1].rank.placementGamesLeft == 3);
+    CHECK(rows.size() == 2 && rows[0].title.id.empty());                     // title is optional (old servers)
+    CHECK(ParseLeaderboard("[{\"position\":1,\"name\":\"a\",\"presence\":\"online\",\"rank\":null},{\"position\":2,\"name\":\"b\",\"rank\":null}]", &rows) && rows.size() == 2 && rows[0].presence == "online" && rows[1].presence.empty());   // players list: presence
+    CHECK(ParseLeaderboard("[{\"position\":1,\"name\":\"a\",\"title\":\"dan1\",\"rank\":null}]", &rows) && rows[0].title.id == "dan1");
+    CHECK(ParseLeaderboard("[{\"position\":1,\"name\":\"a\",\"title\":\"veteran_char\",\"titleChar\":\"Akane\",\"titleYears\":0,\"rank\":null},{\"position\":2,\"name\":\"b\",\"title\":\"years_warrior\",\"titleYears\":12,\"rank\":null}]", &rows)
+          && rows[0].title.chr == "Akane" && rows[1].title.years == 12);
+    {
+        // Title catalog from the server: parse, names by language, parameters, and the English fallback when the font cannot draw it.
+        const char* body = "{\"version\":\"v1\",\"maxYears\":30,\"titles\":["
+            "{\"id\":\"dan1\",\"param\":null,\"name\":{\"ja\":\"\u521d\u6bb5\",\"en\":\"1st Dan\"}},"
+            "{\"id\":\"veteran_char\",\"param\":\"char\",\"name\":{\"ja\":\"\u6b74\u6226\u306e%s\u4f7f\u3044\",\"en\":\"Veteran %s Player\"}},"
+            "{\"id\":\"years_warrior\",\"param\":\"years\",\"name\":{\"ja\":\"%s\u5e74\u6226\u58eb\",\"en\":\"%s-Year Veteran\"}}],"
+            "\"characters\":[{\"id\":\"Akane\",\"name\":{\"ja\":\"\u831c\",\"en\":\"Akane\"}}]}";
+        TitleCatalog cat;
+        CHECK(ParseTitleCatalog(body, &cat) && cat.titles.size() == 3 && cat.chars.size() == 1 && cat.version == "v1");
+        const auto yes = [](const std::string&) { return true; };
+        const auto no = [](const std::string&) { return false; };
+        CHECK(CatalogTitleText(cat, "dan1", false, "", 0, yes) == "1st Dan");
+        CHECK(CatalogTitleText(cat, "dan1", true, "", 0, yes) == "\xE5\x88\x9D\xE6\xAE\xB5");                 // Japanese when the font can draw it
+        CHECK(CatalogTitleText(cat, "dan1", true, "", 0, no).empty());                                            // not drawable: not a title
+        CHECK(CatalogTitleText(cat, "veteran_char", false, "Akane", 0, yes) == "Veteran Akane Player");
+        CHECK(CatalogTitleText(cat, "veteran_char", true, "Akane", 0, no).empty());
+        CHECK(CatalogTitleText(cat, "veteran_char", true, "Nobody", 0, yes).empty());                              // unknown character: not shown
+        CHECK(CatalogTitleText(cat, "years_warrior", false, "", 12, yes) == "12-Year Veteran");
+        CHECK(CatalogTitleText(cat, "years_warrior", true, "", 12, yes) == "12\xE5\xB9\xB4\xE6\x88\xA6\xE5\xA3\xAB");
+        CHECK(CatalogTitleText(cat, "years_warrior", true, "", 0, yes).empty());
+        CHECK(CatalogTitleText(cat, "unknown_id", true, "", 0, yes).empty());
+        CHECK(!ParseTitleCatalog("{\"titles\":[]}", &cat) && !ParseTitleCatalog("not json", &cat));
+        CHECK(FillParam("%s love", "Mai") == "Mai love" && FillParam("no param", "x") == "no param");
+    }
+    CHECK(std::string(TitleEnglish("dan1")) == "1st Dan" && std::string(TitleEnglish("zzz")).empty());
+    CHECK(ParseLeaderboard("[]", &rows) && rows.empty());
+    CHECK(!ParseLeaderboard("{}", &rows));
+    CHECK(!ParseLeaderboard("[1]", &rows));
+
+    Profile p;
+    CHECK(ParseProfile("{\"id\":\"x\",\"name\":\"me\",\"placement\":false,\"placementGamesLeft\":0,\"rank\":{\"tier\":3,\"name\":\"1\xE7\xB4\x9A\",\"points\":10},\"games\":9,\"free\":{\"games\":1,\"wins\":0}}", &p));
+    CHECK(p.ok && p.name == "me" && p.rank.hasRank && p.rank.points == 10 && p.rank.games == 9);
+    CHECK(!ParseProfile("[]", &p));
+}
+
+static void TestUrlGuard()
+{
+    ServerStats s;
+    CHECK(!FetchStats("http://example.invalid", &s) && !s.error.empty());          // http は拒否（通信しない）
+    std::vector<LeaderRow> rows; std::string err;
+    CHECK(!FetchLeaderboard("http://example.invalid", 0, &rows, &err));
+    Profile p;
+    CHECK(!FetchMe("https://example.invalid", "", &p) && p.error == "not registered");
+    CHECK(!FetchMe("http://example.invalid", "tok", &p));
+}
+
+static void TestProfileDetail()
+{
+    using namespace ranked;
+    ProfileDetail d;
+    const char* body = "{\"name\":\"a\",\"games\":7,\"rating\":1234,"
+        "\"record\":{\"ranked\":{\"wins\":3,\"losses\":2,\"draws\":1},\"free\":{\"wins\":1,\"losses\":0,\"draws\":0},\"custom\":{\"wins\":0,\"losses\":0,\"draws\":0}},"
+        "\"characters\":[],\"recent\":[{\"matchId\":\"m\",\"at\":1,\"mode\":\"ranked\",\"opponent\":\"b\",\"result\":\"win\","
+        "\"score\":{\"me\":2,\"opp\":1},\"ratingDelta\":12},{\"mode\":\"free\",\"opponent\":\"c\",\"result\":\"lose\",\"score\":{\"me\":0,\"opp\":2},\"ratingDelta\":null}]}";
+    CHECK(ParseProfileDetail(body, &d));
+    CHECK(d.ok && d.games == 7 && d.hasRating && d.rating == 1234);
+    CHECK(d.rankedRecord.wins == 3 && d.rankedRecord.losses == 2 && d.rankedRecord.draws == 1 && d.freeRecord.wins == 1);
+    CHECK(d.recent.size() == 2 && d.recent[0].opponent == "b" && d.recent[0].scoreMe == 2 && d.recent[0].hasDelta && d.recent[0].delta == 12);
+    CHECK(d.recent[1].result == "lose" && !d.recent[1].hasDelta);
+    ProfileDetail bad;
+    CHECK(!ParseProfileDetail("[1,2]", &bad));
+    CHECK(!ParseProfileDetail("not json", &bad));
+    ProfileDetail unrated;
+    CHECK(ParseProfileDetail("{\"games\":0,\"rating\":null,\"record\":{},\"recent\":[]}", &unrated) && !unrated.hasRating && unrated.recent.empty());
+}
+
+static void TestMyReplays()
+{
+    using namespace ranked;
+    std::vector<ReplayRow> rows;
+    const char* body = "[{\"matchId\":\"m1\",\"mode\":\"ranked\",\"at\":1700000000000,\"role\":\"host\",\"opponent\":\"b\",\"won\":true,"
+        "\"games\":[{\"gameNo\":1,\"winner\":\"host\",\"replayId\":\"r1\",\"size\":10,\"video\":true},{\"gameNo\":2,\"winner\":\"guest\",\"replayId\":null,\"size\":null,\"video\":false}]},"
+        "{\"matchId\":\"m2\",\"mode\":\"free\",\"at\":1,\"role\":\"guest\",\"opponent\":\"c\",\"won\":null,\"games\":[]}]";
+    CHECK(ParseMyReplays(body, &rows));
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].mode == "ranked" && rows[0].opponent == "b" && rows[0].result == 1 && rows[0].games == 2 && rows[0].replays == 1 && rows[0].videos == 1);
+    CHECK(rows[1].result == -1 && rows[1].games == 0);
+    std::vector<ReplayRow> bad;
+    CHECK(!ParseMyReplays("{}", &bad));
+    CHECK(ParseMyReplays("[]", &bad) && bad.empty());
+}
+
+static void TestConfig()
+{
+    // 一時フォルダに、Concerto 版と同じ形のファイルを作って読む
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring dir = std::wstring(tmp) + L"ranked_cfg_test_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    auto write = [&](const wchar_t* name, const std::string& text) {
+        const HANDLE h = CreateFileW((dir + L"\\" + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD n = 0; WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &n, nullptr); CloseHandle(h);
+    };
+    write(L"config.json", "{\"server_url\":\"https://prod.example/\",\"player_name\":\"\xE3\x83\x86\",\"token\":\"tok_abc-1.2\",\"upload_replays\":true}");
+    write(L"config_dev.json", "{\"server_url\":\"http://127.0.0.1:28080\",\"player_name\":\"\",\"token\":\"\"}");
+    RankConfig c;
+    CHECK(LoadRankConfig(&c, false, dir) && c.loaded && c.serverUrl == "https://prod.example" && c.registered() && c.token == "tok_abc-1.2");
+    CHECK(c.uploadReplays && c.autoAccept);                                    // 初期値は、Concerto 版の設定（config.json）から。auto_accept が書いていなければ、承諾する（既定は ON）
+    write(L"config.json", "{\"server_url\":\"https://prod.example/\",\"player_name\":\"x\",\"token\":\"t\",\"auto_accept\":false}");
+    CHECK(LoadRankConfig(&c, false, dir) && !c.autoAccept);                    // 書いてあれば、そのとおり（確認する）
+    write(L"config.json", "{\"server_url\":\"https://prod.example/\",\"player_name\":\"\xE3\x83\x86\",\"token\":\"tok_abc-1.2\",\"upload_replays\":true}");
+    CHECK(LoadRankConfig(&c, true, dir) && c.loaded && !c.registered());
+    // mod 版だけの設定（config.json には書かない）
+    {
+        bool aa = false, ur = false;
+        CHECK(!LoadModSettings(&aa, &ur, false, dir));                          // ファイルが無い
+        CHECK(SaveModSettings(true, false, false, dir));
+        CHECK(LoadModSettings(&aa, &ur, false, dir) && aa && !ur);
+        CHECK(SaveModSettings(false, true, true, dir));                         // 開発用は、別のファイル
+        CHECK(LoadModSettings(&aa, &ur, true, dir) && !aa && ur);
+        CHECK(LoadModSettings(&aa, &ur, false, dir) && aa && !ur);              // 本番用は、変わらない
+        CHECK(LoadRankConfig(&c, false, dir) && c.token == "tok_abc-1.2");      // config.json は、そのまま
+        DeleteFileW((dir + L"\\mod_settings.json").c_str());
+        DeleteFileW((dir + L"\\mod_settings_dev.json").c_str());
+    }
+    CHECK(!LoadRankConfig(&c, false, dir + L"_none") && !c.loaded);
+    write(L"config.json", "{broken");
+    CHECK(!LoadRankConfig(&c, false, dir) && !c.loaded);
+    DeleteFileW((dir + L"\\config.json").c_str());
+    DeleteFileW((dir + L"\\config_dev.json").c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+static void TestWebSocket()
+{
+    using namespace ranked;
+    // RFC 6455 section 1.3 / 5.7 の例
+    CHECK(WebSocketAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    const uint8_t mask[4] = {0x37, 0xfa, 0x21, 0x3d};
+    const std::string masked = BuildClientFrame(0x1, "Hello", mask);
+    const unsigned char expectMasked[] = {0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58};
+    CHECK(masked.size() == sizeof(expectMasked) && std::memcmp(masked.data(), expectMasked, sizeof(expectMasked)) == 0);
+    // 126 バイト以上は、2 バイトの長さ
+    const std::string big(300, 'x');
+    const std::string bigFrame = BuildClientFrame(0x1, big, mask);
+    CHECK(static_cast<uint8_t>(bigFrame[1]) == (0x80 | 126) && static_cast<uint8_t>(bigFrame[2]) == 0x01 && static_cast<uint8_t>(bigFrame[3]) == 0x2C);
+    CHECK(bigFrame.size() == 4 + 4 + 300);
+
+    // サーバーから来る枠（マスクなし）。2回に分けて届いても、組み立てられる
+    WsFrameParser p;
+    WsFrame f;
+    const unsigned char hello[] = {0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f};
+    p.Feed(hello, 3);
+    CHECK(!p.Next(&f));
+    p.Feed(hello + 3, sizeof(hello) - 3);
+    CHECK(p.Next(&f) && f.opcode == 0x1 && f.fin && f.payload == "Hello");
+    CHECK(!p.Next(&f));
+    // 続けて2枠
+    std::string two;
+    two.append(reinterpret_cast<const char*>(hello), sizeof(hello));
+    const unsigned char ping[] = {0x89, 0x00};
+    two.append(reinterpret_cast<const char*>(ping), sizeof(ping));
+    p.Feed(reinterpret_cast<const uint8_t*>(two.data()), two.size());
+    CHECK(p.Next(&f) && f.payload == "Hello");
+    CHECK(p.Next(&f) && f.opcode == 0x9 && f.payload.empty());
+    // 126 の長さ
+    std::string longFrame;
+    longFrame.push_back(static_cast<char>(0x81)); longFrame.push_back(126); longFrame.push_back(0x01); longFrame.push_back(0x2C);
+    longFrame += std::string(300, 'y');
+    p.Feed(reinterpret_cast<const uint8_t*>(longFrame.data()), longFrame.size());
+    CHECK(p.Next(&f) && f.payload.size() == 300 && !p.failed());
+    // サーバーの枠にマスクが付いていたら、プロトコル違反
+    WsFrameParser bad1;
+    const unsigned char masked1[] = {0x81, 0x85, 1, 2, 3, 4, 0, 0, 0, 0, 0};
+    bad1.Feed(masked1, sizeof(masked1));
+    CHECK(!bad1.Next(&f) && bad1.failed());
+    // 予約ビット
+    WsFrameParser bad2;
+    const unsigned char rsv[] = {0xC1, 0x00};
+    bad2.Feed(rsv, sizeof(rsv));
+    CHECK(!bad2.Next(&f) && bad2.failed());
+    // 大きすぎる枠は、受け取らない（メモリを守る）
+    WsFrameParser bad3;
+    const unsigned char huge[] = {0x81, 127, 0, 0, 0, 0, 0, 0x10, 0x00, 0x00};   // 1 MiB
+    bad3.Feed(huge, sizeof(huge));
+    CHECK(!bad3.Next(&f) && bad3.failed());
+
+    // 平文は、手元（ループバック）以外には、つながない
+    netplay::tls::SecureSocket sock;
+    std::string err;
+    CHECK(!sock.Connect("example.com", "80", false, 1000, &err) && err.find("loopback") != std::string::npos);
+    // 不正なトークン・URL は、始める前に断る
+    RankClient c;
+    CHECK(!c.Start("https://example.com", "bad token!"));
+    CHECK(!c.Start("ftp://example.com", "tok"));
+}
+
+// 接続の要求に、版と経路（ver / src）が付くこと。手元（ループバック）の受け口で、最初の行を読む
+static void TestWsRequestCarriesVersion()
+{
+    using namespace ranked;
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = 0; inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    CHECK(bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0 && listen(ls, 1) == 0);
+    int alen = sizeof(a); getsockname(ls, reinterpret_cast<sockaddr*>(&a), &alen);
+    const int port = ntohs(a.sin_port);
+    RankClient c;
+    CHECK(c.Start("http://127.0.0.1:" + std::to_string(port), "tok123"));
+    fd_set rd; FD_ZERO(&rd); FD_SET(ls, &rd);
+    timeval tv{5, 0};
+    std::string req;
+    if (select(0, &rd, nullptr, nullptr, &tv) > 0)
+    {
+        SOCKET cs = accept(ls, nullptr, nullptr);
+        char buf[2048]; const int n = recv(cs, buf, sizeof(buf) - 1, 0);
+        if (n > 0) { req.assign(buf, static_cast<size_t>(n)); }
+        closesocket(cs);
+    }
+    c.Stop();
+    closesocket(ls);
+    const std::string want = std::string("GET /ws?token=tok123&ver=") + netplay::build_info::kVersion + "&src=mod HTTP/1.1";
+    if (req.compare(0, want.size(), want) != 0) { std::printf("ws request was: %.80s\n", req.c_str()); }
+    CHECK(req.compare(0, want.size(), want) == 0);
+}
+
+static bool Has(const std::vector<std::string>& v, const char* needle)
+{
+    for (const std::string& m : v) { if (m.find(needle) != std::string::npos) { return true; } }
+    return false;
+}
+
+static void TestSession()
+{
+    using namespace ranked;
+    Session s;
+    CHECK(!s.Search("ranked", 0));                       // つながる前は、探せない
+    s.OnConnecting();
+    CHECK(s.View(0).phase == SessionPhase::Connecting && !s.Search("ranked", 0));
+    s.OnConnected();
+    CHECK(s.View(0).phase == SessionPhase::Connected);
+    CHECK(!s.Search("bogus", 0));
+    CHECK(s.Search("ranked", 1000));
+    auto out = s.TakeOutbox();
+    CHECK(out.size() == 1 && out[0] == "{\"type\":\"queue.join\",\"mode\":\"ranked\",\"replayConsent\":false}");
+    CHECK(s.TakeOutbox().empty());
+    CHECK(s.View(13500).phase == SessionPhase::Queued && s.View(13500).queuedSeconds == 12);
+    CHECK(!s.Search("free", 2000));                       // 探している間は、重ねて探せない
+
+    // 両方 ON（ランクとフリーを、同時に探す）
+    {
+        Session b; b.OnConnecting(); b.OnConnected();
+        CHECK(b.Search("both", 0));
+        auto o = b.TakeOutbox();
+        CHECK(o.size() == 1 && o[0] == "{\"type\":\"queue.join\",\"mode\":\"both\",\"replayConsent\":false}");
+        CHECK(b.View(0).searchMode == "both");
+    }
+
+    // リプレイ送信に同意している: queue.join で申告する（両者が同意した試合だけ、サーバーに残る）
+    {
+        Session c; c.OnConnecting(); c.OnConnected();
+        c.SetReplayConsent(true);
+        CHECK(c.Search("ranked", 0));
+        auto o = c.TakeOutbox();
+        CHECK(o.size() == 1 && o[0] == "{\"type\":\"queue.join\",\"mode\":\"ranked\",\"replayConsent\":true}");
+    }
+
+    // 成立
+    const char* found = "{\"type\":\"match.found\",\"matchId\":\"m-1\",\"role\":\"host\",\"mode\":\"ranked\",\"replayBoth\":true,"
+                        "\"opponent\":{\"name\":\"\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\",\"rank\":\"2\xE7\xB4\x9A\"},\"acceptWithinMs\":20000}";
+    s.OnMessage(found, 5000);
+    SessionView v = s.View(5000);
+    CHECK(v.phase == SessionPhase::Found && v.offer.matchId == "m-1" && v.offer.role == "host" && v.offer.replayBoth);
+    CHECK(v.offer.opponentName == "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88" && v.offer.opponentRank == "2\xE7\xB4\x9A");
+    CHECK(v.acceptSecondsLeft == 20 && s.View(10000).acceptSecondsLeft == 15 && s.View(30000).acceptSecondsLeft == 0);
+    CHECK(s.TakeAlert() && !s.TakeAlert());               // 通知音は、1回だけ
+    // 承諾
+    CHECK(s.Accept());
+    out = s.TakeOutbox();
+    CHECK(out.size() == 1 && out[0] == "{\"type\":\"match.accept\",\"matchId\":\"m-1\"}");
+    CHECK(s.View(6000).phase == SessionPhase::Accepted && !s.Accept());
+    // 開始（段階3 は、まだ接続しないので、丁寧に取りやめる）
+    s.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m-1\",\"role\":\"host\"}", 7000);
+    out = s.TakeOutbox();
+    CHECK(Has(out, "match.abort") && Has(out, "\"reason\":\"quit\"") && Has(out, "m-1"));
+    CHECK(s.View(7000).phase == SessionPhase::Connected && s.View(7000).matchReady);
+    s.OnMessage("{\"type\":\"match.cancelled\",\"matchId\":\"m-1\",\"reason\":\"opponent_disconnected\"}", 7100);   // 取りやめた試合の知らせ
+    CHECK(s.View(7100).notice == "MATCH READY (NOT CONNECTED YET)");
+
+    // 相手の辞退
+    CHECK(s.Search("free", 8000));
+    s.TakeOutbox();
+    s.OnMessage(found, 9000);
+    s.OnMessage("{\"type\":\"match.cancelled\",\"matchId\":\"m-1\",\"reason\":\"opponent_declined\"}", 9500);
+    CHECK(s.View(9500).phase == SessionPhase::Connected && s.View(9500).notice == "OPPONENT DECLINED");
+    // 答えないまま期限が切れた（サーバーは、辞退と同じ 'declined' を送る）
+    CHECK(s.Search("ranked", 9600));
+    s.TakeOutbox();
+    s.OnMessage(found, 9700);
+    s.OnMessage("{\"type\":\"match.cancelled\",\"matchId\":\"m-1\",\"reason\":\"declined\"}", 9800);
+    CHECK(s.View(9800).phase == SessionPhase::Connected && s.View(9800).notice == "TIMED OUT");
+    // 自分の辞退
+    CHECK(s.Search("ranked", 10000));
+    s.TakeOutbox();
+    s.OnMessage(found, 10500);
+    CHECK(s.Decline());
+    out = s.TakeOutbox();
+    CHECK(out.size() == 1 && Has(out, "match.decline") && s.View(10600).phase == SessionPhase::Connected);
+    // 取り消し
+    CHECK(s.Search("ranked", 11000) && s.Cancel());
+    out = s.TakeOutbox();
+    CHECK(Has(out, "queue.join") && Has(out, "queue.leave") && s.View(11100).phase == SessionPhase::Connected);
+    CHECK(!s.Cancel());
+    // サーバーが断った（ペナルティ中など）
+    CHECK(s.Search("ranked", 12000));
+    s.TakeOutbox();
+    s.OnMessage("{\"type\":\"error\",\"code\":\"banned\",\"message\":\"x\"}", 12100);
+    CHECK(s.View(12100).phase == SessionPhase::Connected && s.View(12100).notice == "ERROR: banned");
+    // 期限切れの知らせが届かなくても、固まらない
+    CHECK(s.Search("ranked", 13000));
+    s.TakeOutbox();
+    s.OnMessage(found, 13500);
+    s.Tick(13500 + 20000 + 3999);
+    CHECK(s.View(40000).phase == SessionPhase::Found);
+    s.Tick(13500 + 20000 + 4000);
+    CHECK(s.View(40000).phase == SessionPhase::Connected && s.View(40000).notice == "TIMED OUT");
+    // メンテナンスの知らせ
+    s.OnMessage("{\"type\":\"maintenance\",\"on\":true,\"message\":\"M\",\"etaAt\":1}", 41000);
+    CHECK(s.View(41000).maintenance && s.View(41000).maintenanceMessage == "M");
+    s.OnMessage("{\"type\":\"maintenance\",\"on\":false}", 42000);
+    CHECK(!s.View(42000).maintenance && s.View(42000).maintenanceMessage.empty());
+    // 不正な知らせは、無視する
+    s.OnMessage("not json", 43000);
+    s.OnMessage("{\"type\":\"match.found\"}", 43000);        // matchId が無い
+    s.OnMessage("[]", 43000);
+    CHECK(s.View(43000).phase == SessionPhase::Connected);
+    // 切断（ほかの場所で接続）
+    s.OnClosed(4001, "");
+    CHECK(s.View(44000).phase == SessionPhase::Failed && s.View(44000).notice == "SIGNED IN ELSEWHERE (LAUNCHER?)");
+    s.Reset();
+    // 引き継ぎで、トークンが替わった（4003）/ 別の経路で対戦中（4002）
+    s.OnConnecting(); s.OnConnected();
+    s.OnClosed(4003, "");
+    CHECK(s.View(45000).phase == SessionPhase::Failed && s.View(45000).notice == "TOKEN REPLACED");
+    s.Reset();
+    s.OnConnecting(); s.OnConnected();
+    s.OnClosed(4002, "");
+    CHECK(s.View(46000).phase == SessionPhase::Failed && s.View(46000).notice == "IN A MATCH ELSEWHERE");
+    s.Reset();
+    CHECK(s.View(0).phase == SessionPhase::Offline);
+}
+
+// ---- Session 段階4: 接続・対戦・結果 ----
+static void TestSessionStage4()
+{
+    using namespace ranked;
+    Session s;
+    s.SetAbortOnStart(false);
+    s.OnConnecting(); s.OnConnected();
+    s.SetEndpoint("203.0.113.5", 4567);
+    CHECK(s.Search("free", 1000));
+    std::vector<std::string> out = s.TakeOutbox();
+    CHECK(out.size() == 1 && out[0] == "{\"type\":\"queue.join\",\"mode\":\"free\",\"endpoint\":{\"host\":\"203.0.113.5\",\"port\":4567},\"replayConsent\":false}");
+    s.SetEndpoint("bad host\"", 4567);                                   // 不正なアドレスは、送らない
+    s.Cancel(); s.TakeOutbox();
+    CHECK(s.Search("ranked", 1000));
+    out = s.TakeOutbox();
+    CHECK(out.size() == 1 && out[0].find("endpoint") == std::string::npos);
+    s.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m1\",\"role\":\"host\",\"mode\":\"ranked\",\"acceptWithinMs\":20000,\"opponent\":{\"name\":\"X\",\"rank\":\"1級\"}}", 2000);
+    CHECK(s.Accept()); s.TakeOutbox();
+    s.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m1\",\"role\":\"host\",\"mode\":\"ranked\",\"custom\":false,\"peer\":{\"host\":\"198.51.100.7\",\"port\":5555},\"relayKey\":\"abc\"}", 3000);
+    CHECK(s.View(3000).phase == SessionPhase::Starting && s.View(3000).matchActive);
+    MatchStart st;
+    CHECK(s.TakeStart(&st) && st.role == "host" && st.peerHost == "198.51.100.7" && st.peerPort == 5555 && st.relayKey == "abc");
+    CHECK(!s.TakeStart(&st));                                            // 1回だけ
+    CHECK(s.MatchConnected());
+    out = s.TakeOutbox();
+    CHECK(out.size() == 1 && out[0].find("match.connected") != std::string::npos && out[0].find("\"perGame\":false") != std::string::npos);
+    CHECK(s.View(3000).phase == SessionPhase::Playing);
+    s.OnMessage("{\"type\":\"match.result\",\"matchId\":\"m1\",\"won\":true,\"score\":{\"host\":2,\"guest\":1}}", 4000);
+    CHECK(s.TakeMatchEnded() && s.View(4000).phase == SessionPhase::Connected && s.View(4000).resultLine == "YOU WON 2-1");
+    CHECK(!s.TakeMatchEnded());
+
+    // 遊んでいる最中に、ほかの接続（ランチャーなど）に 4001 で切られても、試合は止めない。ほかの理由の切断は、止める
+    {
+        Session k; k.SetAbortOnStart(false); k.OnConnecting(); k.OnConnected(); k.Search("free", 0); k.TakeOutbox();
+        k.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m9\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+        k.Accept(); k.TakeOutbox();
+        k.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m9\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+        k.OnClosed(4001, "");
+        CHECK(!k.TakeMatchEnded());
+        Session q; q.SetAbortOnStart(false); q.OnConnecting(); q.OnConnected(); q.Search("free", 0); q.TakeOutbox();
+        q.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m8\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+        q.Accept(); q.TakeOutbox();
+        q.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m8\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+        q.OnClosed(1006, "");
+        CHECK(q.TakeMatchEnded());
+    }
+
+    // 1本ごとの「やめる」: 確定した本の数を覚え、match.leave を送る。相手がやめたときは、そのことを知らせる
+    {
+        auto playing = [](Session& k) {
+            k.SetAbortOnStart(false); k.OnConnecting(); k.OnConnected(); k.Search("free", 0);
+            k.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m7\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+            k.Accept();
+            k.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m7\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+            k.MatchConnected(); k.TakeOutbox();
+        };
+        Session k; playing(k);
+        CHECK(k.GamesSettled() == 0);
+        k.OnMessage("{\"type\":\"game.result\",\"matchId\":\"other\",\"gameNo\":1}", 0);
+        CHECK(k.GamesSettled() == 0);
+        k.OnMessage("{\"type\":\"game.result\",\"matchId\":\"m7\",\"gameNo\":1}", 0);
+        CHECK(k.GamesSettled() == 1);
+        CHECK(k.MatchLeave() && !k.MatchLeave() && k.TakeMatchEnded());
+        out = k.TakeOutbox();
+        CHECK(out.size() == 1 && out[0] == "{\"type\":\"match.leave\",\"matchId\":\"m7\"}");
+        Session q; playing(q);
+        q.OnMessage("{\"type\":\"match.result\",\"matchId\":\"m7\",\"won\":true,\"score\":{\"host\":1,\"guest\":0},\"ended\":\"left\",\"leftBy\":\"opponent\"}", 0);
+        CHECK(q.EndedByResult() == 2);
+        CHECK(q.TakeMatchEnded() && q.View(0).notice == "OPPONENT LEFT" && q.View(0).resultLine == "YOU WON 1-0");
+    }
+
+    // ゲスト側の見え方、別の試合IDの結果は、無視する
+    Session g; g.SetAbortOnStart(false); g.OnConnecting(); g.OnConnected(); g.Search("free", 0); g.TakeOutbox();
+    g.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m2\",\"role\":\"guest\",\"mode\":\"free\",\"opponent\":{\"name\":\"Y\"}}", 0);
+    g.Accept(); g.TakeOutbox();
+    g.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m2\",\"role\":\"guest\",\"mode\":\"free\",\"peer\":null,\"relayKey\":\"k\"}", 0);
+    CHECK(g.TakeStart(&st) && st.role == "guest" && st.peerHost.empty());
+    g.OnMessage("{\"type\":\"match.result\",\"matchId\":\"other\",\"won\":true}", 0);
+    CHECK(g.View(0).phase == SessionPhase::Starting);
+    g.OnMessage("{\"type\":\"match.result\",\"matchId\":\"m2\",\"won\":false,\"score\":{\"host\":2,\"guest\":0}}", 0);
+    CHECK(g.View(0).resultLine == "YOU LOST 0-2");
+
+    // 中断: match.abort を送って、Connected に戻る。接続中の切断も、終了として扱う
+    Session a; a.SetAbortOnStart(false); a.OnConnecting(); a.OnConnected(); a.Search("free", 0); a.TakeOutbox();
+    a.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m3\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+    a.Accept(); a.TakeOutbox();
+    a.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m3\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+    CHECK(a.MatchAbort("self"));
+    out = a.TakeOutbox();
+    CHECK(out.size() == 1 && out[0].find("match.abort") != std::string::npos && out[0].find("\"self\"") != std::string::npos);
+    CHECK(a.TakeMatchEnded() && a.View(0).phase == SessionPhase::Connected);
+    a.OnMessage("{\"type\":\"match.cancelled\",\"matchId\":\"m3\",\"reason\":\"opponent_disconnected\"}", 0);   // 自分が取りやめた後の知らせは、表示を上書きしない
+    CHECK(a.View(0).notice == "MATCH ABORTED");
+    // サーバーに取り消された
+    Session c; c.SetAbortOnStart(false); c.OnConnecting(); c.OnConnected(); c.Search("free", 0); c.TakeOutbox();
+    c.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m4\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+    c.Accept(); c.TakeOutbox();
+    c.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m4\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+    c.OnMessage("{\"type\":\"match.cancelled\",\"matchId\":\"m4\",\"reason\":\"opponent_disconnected\"}", 0);
+    CHECK(c.TakeMatchEnded() && c.View(0).notice == "OPPONENT LEFT");
+    Session d; d.SetAbortOnStart(false); d.OnConnecting(); d.OnConnected(); d.Search("free", 0); d.TakeOutbox();
+    d.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m5\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+    d.Accept(); d.TakeOutbox();
+    d.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m5\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+    d.OnClosed(1006, "lost");
+    CHECK(d.TakeMatchEnded());
+    // 既定（段階3）の動きは、変わらない
+    Session e; e.OnConnecting(); e.OnConnected(); e.Search("free", 0); e.TakeOutbox();
+    e.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m6\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+    e.Accept(); e.TakeOutbox();
+    e.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m6\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+    CHECK(e.View(0).phase == SessionPhase::Connected && e.TakeOutbox().size() == 1);
+}
+
+// ---- UdpBridge: ループバック上の、偽のサーバー・偽の Revival を使った試験 ----
+static SOCKET TestSocket(uint16_t* port)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in sa = {};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+    int len = sizeof(sa);
+    getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len);
+    *port = ntohs(sa.sin_port);
+    DWORD tv = 1500;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    return s;
+}
+
+static void SendLoop(SOCKET s, uint16_t port, const std::string& data, const char* host = "127.0.0.1")
+{
+    sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    InetPtonA(AF_INET, host, &to.sin_addr);
+    to.sin_port = htons(port);
+    sendto(s, data.data(), static_cast<int>(data.size()), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+}
+
+static std::string RecvStr(SOCKET s, sockaddr_in* from = nullptr)
+{
+    char buf[2048];
+    sockaddr_in f = {};
+    int fl = sizeof(f);
+    const int n = recvfrom(s, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&f), &fl);
+    if (from) { *from = f; }
+    return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
+}
+
+static void TestUdpBridge()
+{
+    using namespace ranked;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    // 制御パケット
+    const std::string pkt = BuildControlPacket('P', "xy");
+    char kind = 0; std::string payload;
+    CHECK(pkt.size() == 7 && ParseControlPacket(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size(), &kind, &payload) && kind == 'P' && payload == "xy");
+    CHECK(!ParseControlPacket(reinterpret_cast<const uint8_t*>("hello"), 5, &kind, &payload));
+    CHECK(!ParseControlPacket(reinterpret_cast<const uint8_t*>(pkt.data()), 4, &kind, &payload));
+
+    // STUN: 偽のサーバーが、W に、I で答える
+    uint16_t serverPort = 0;
+    SOCKET server = TestSocket(&serverPort);
+    std::atomic<bool> stopServer{false};
+    std::thread serverThread([&]()
+    {
+        // 中継の役もする: R で登録 → K。登録済みの2者の間で、ゲームのデータを転送
+        sockaddr_in regs[2] = {};
+        int regCount = 0;
+        while (!stopServer)
+        {
+            sockaddr_in from = {};
+            const std::string m = RecvStr(server, &from);
+            if (m.empty()) { continue; }
+            char k = 0; std::string pl;
+            const uint16_t fp = ntohs(from.sin_port);
+            if (ParseControlPacket(reinterpret_cast<const uint8_t*>(m.data()), m.size(), &k, &pl))
+            {
+                if (k == 'W') { SendLoop(server, fp, BuildControlPacket('I', "{\"host\":\"127.0.0.1\",\"port\":" + std::to_string(fp) + "}")); }
+                else if (k == 'R' && pl == "key-ok")
+                {
+                    bool known = false;
+                    for (int i = 0; i < regCount; ++i) { if (regs[i].sin_port == from.sin_port) { known = true; } }
+                    if (!known && regCount < 2) { regs[regCount++] = from; }
+                    SendLoop(server, fp, BuildControlPacket('K', std::string()));
+                }
+                else if (k == 'Y' && regCount == 2)   // 本物のサーバーと同じ: 合図は、中身ごと、相手へ転送する
+                {
+                    for (int i = 0; i < 2; ++i) { if (regs[i].sin_port == from.sin_port) { SendLoop(server, ntohs(regs[1 - i].sin_port), m); } }
+                }
+                continue;
+            }
+            for (int i = 0; i < regCount; ++i)
+            {
+                if (regs[i].sin_port == from.sin_port && regCount == 2)
+                {
+                    SendLoop(server, ntohs(regs[1 - i].sin_port), m);
+                }
+            }
+        }
+    });
+    const UdpAddr serverAddr{"127.0.0.1", serverPort};
+
+    {
+        UdpBridge a, b;
+        std::string err;
+        CHECK(a.StartRemote(&err) && b.StartRemote(&err));
+        UdpAddr seen;
+        CHECK(a.Discover(serverAddr, 3000, &seen) && seen.host == "127.0.0.1" && seen.port == a.RemotePort());
+        CHECK(!a.Discover(UdpAddr{"127.0.0.1", 1}, 600, &seen));          // 答えが無ければ、失敗
+        {
+            // サーバーの宛先が、IP ではなくホスト名（config.json の udp_host が空だと、server_url のホスト名になる）でも、探索できる
+            std::string ip;
+            CHECK(ResolveHost("1.2.3.4", &ip) && ip == "1.2.3.4");                      // 数字は、そのまま
+            CHECK(!ResolveHostCached("localhost", &ip) || ip == "127.0.0.1");
+            CHECK(ResolveHost("localhost", &ip) && ip == "127.0.0.1");
+            CHECK(ResolveHostCached("localhost", &ip) && ip == "127.0.0.1");            // 引いたあとは、待たずに分かる
+            CHECK(!ResolveHost("no-such-host.invalid", &ip));
+            CHECK(!ResolveHostCached("no-such-host.invalid", &ip));
+            UdpAddr seenByName;
+            CHECK(b.Discover(UdpAddr{"localhost", serverPort}, 3000, &seenByName) && seenByName.host == "127.0.0.1" && seenByName.port == b.RemotePort());
+            CHECK(!b.Discover(UdpAddr{"no-such-host.invalid", serverPort}, 600, &seenByName));   // 引けなければ、失敗
+        }
+
+        // 直結: 同時にパンチ → 両方が「直結」
+        const UdpAddr pa{"127.0.0.1", a.RemotePort()}, pb{"127.0.0.1", b.RemotePort()};
+        RouteKind ra = RouteKind::Failed, rb = RouteKind::Failed;
+        std::thread tb([&]() { rb = b.ConnectPeer(&pa, serverAddr, "key-b", 3000, false); });
+        ra = a.ConnectPeer(&pb, serverAddr, "key-a", 3000, false);
+        tb.join();
+        CHECK(ra == RouteKind::Direct && rb == RouteKind::Direct);
+
+        // 本物の Revival の代わり: ホスト側は待ち受け、ゲスト側は、ブリッジに接続する
+        uint16_t revivalPort = 0;
+        SOCKET revival = TestSocket(&revivalPort);
+        uint16_t hostBridge = 0, guestBridge = 0;
+        CHECK(a.StartLocal(true, revivalPort, 0, &hostBridge, &err));
+        CHECK(b.StartLocal(false, 0, 0, &guestBridge, &err) && guestBridge != 0);
+        uint16_t clientPort = 0;
+        SOCKET client = TestSocket(&clientPort);
+        SendLoop(client, guestBridge, "ping-from-guest", kGuestBridgeHost);                    // ゲストの Revival → ブリッジ → ホストの Revival
+        CHECK(RecvStr(revival) == "ping-from-guest");
+        sockaddr_in rfrom = {};
+        SendLoop(revival, hostBridge, "pong-from-host");                      // ホストの Revival → ブリッジ → ゲストの Revival（最初の送信元を覚えている）
+        (void)rfrom;
+        CHECK(RecvStr(client) == "pong-from-host");
+        // 制御パケットは、Revival に渡さない。READY は、相手に、フラグとして届く
+        a.SendReady();
+        CHECK(b.WaitReady(2000));
+        // 「続ける／やめる」が、相手に届く（直結）。古い・重複した知らせでは、戻らない
+        {
+            auto peerIs = [](UdpBridge& br, int round, int choice) {
+                int r = 0, ch = 0;
+                for (int i = 0; i < 100; ++i) { br.PeerChoice(&r, &ch); if (r == round && ch == choice) { return true; } std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+                return false;
+            };
+            auto helloIs = [](UdpBridge& br, int want) { for (int i = 0; i < 100; ++i) { if (br.PeerHello() == want) { return true; } std::this_thread::sleep_for(std::chrono::milliseconds(20)); } return false; };
+            CHECK(a.PeerHello() == 0);
+            a.SendHello(false); CHECK(helloIs(b, 1));
+            b.SendHello(true); CHECK(helloIs(a, 2));
+            a.SendChoice(1, 0); CHECK(peerIs(b, 1, 0));
+            a.SendChoice(1, 1); CHECK(peerIs(b, 1, 1));
+            b.SendChoice(1, 2); CHECK(peerIs(a, 1, 2));
+            a.SendChoice(1, 0); a.SendChoice(2, 0); CHECK(peerIs(b, 2, 0));
+            a.SendChoice(1, 2); std::this_thread::sleep_for(std::chrono::milliseconds(200)); CHECK(peerIs(b, 2, 0));
+        }
+        SendLoop(client, guestBridge, BuildControlPacket('Z', "ignored"), kGuestBridgeHost);     // 未知の制御は、Revival へも、相手へも、行かない
+        SendLoop(client, guestBridge, "after-ctrl", kGuestBridgeHost);
+        CHECK(RecvStr(revival) == "after-ctrl");
+        closesocket(revival);
+        closesocket(client);
+    }
+    {
+        // 回帰: 本物の Revival（ゲスト）は、ini のポート P を、自分のソケットの番号にも使う（127.0.0.1:P から P へ送る）。
+        // 橋が 127.0.0.1:P を取ると、ゲームの送信元＝橋の宛先になり、橋が、相手のパケットを、自分へ送って、相手へ反射する
+        // （ゲームには何も届かず、握手が進まない）。橋は 127.0.0.2:P に置く。ゲームのソケットは、同じ番号 P で、先に取る。
+        UdpBridge a, b;
+        std::string err;
+        CHECK(a.StartRemote(&err) && b.StartRemote(&err));
+        const UdpAddr pa{"127.0.0.1", a.RemotePort()}, pb{"127.0.0.1", b.RemotePort()};
+        RouteKind ra = RouteKind::Failed, rb = RouteKind::Failed;
+        std::thread tb([&]() { rb = b.ConnectPeer(&pa, serverAddr, "key-b", 3000, false); });
+        ra = a.ConnectPeer(&pb, serverAddr, "key-a", 3000, false);
+        tb.join();
+        CHECK(ra == RouteKind::Direct && rb == RouteKind::Direct);
+        uint16_t revivalPort = 0, hostBridge = 0, guestBridge = 0, P = 0;
+        SOCKET revival = TestSocket(&revivalPort);
+        { SOCKET t = TestSocket(&P); closesocket(t); }
+        SOCKET game = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        BOOL one = TRUE;
+        setsockopt(game, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        sockaddr_in gsa = {};
+        gsa.sin_family = AF_INET;
+        gsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        gsa.sin_port = htons(P);
+        CHECK(bind(game, reinterpret_cast<sockaddr*>(&gsa), sizeof(gsa)) == 0);
+        DWORD tv = 1500;
+        setsockopt(game, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        CHECK(a.StartLocal(true, revivalPort, 0, &hostBridge, &err));
+        CHECK(b.StartLocal(false, 0, P, &guestBridge, &err) && guestBridge == P);
+        SendLoop(game, P, "g2h", kGuestBridgeHost);
+        CHECK(RecvStr(revival) == "g2h");                                   // ゲーム → 橋 → ホスト
+        SendLoop(revival, hostBridge, "h2g");
+        CHECK(RecvStr(game) == "h2g");                                      // ホスト → 橋 → ゲーム（自分へ反射せず、ゲームに届く）
+        DWORD shortTv = 400;
+        setsockopt(revival, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&shortTv), sizeof(shortTv));
+        CHECK(RecvStr(revival).empty());                                    // 反射した「h2g」は、ホストへ戻ってこない
+        closesocket(revival);
+        closesocket(game);
+    }
+    {
+        // 中継: 直結を使わない（forceRelay）。偽のサーバーが、登録した2者の間で、データを転送する
+        UdpBridge a, b;
+        std::string err;
+        CHECK(a.StartRemote(&err) && b.StartRemote(&err));
+        RouteKind ra = RouteKind::Failed, rb = RouteKind::Failed;
+        std::thread tb([&]() { rb = b.ConnectPeer(nullptr, serverAddr, "key-ok", 3000, true); });
+        ra = a.ConnectPeer(nullptr, serverAddr, "key-ok", 3000, true);
+        tb.join();
+        CHECK(ra == RouteKind::Relay && rb == RouteKind::Relay);
+        uint16_t revivalPort = 0, hostBridge = 0, guestBridge = 0, clientPort = 0;
+        SOCKET revival = TestSocket(&revivalPort);
+        SOCKET client = TestSocket(&clientPort);
+        CHECK(a.StartLocal(true, revivalPort, 0, &hostBridge, &err) && b.StartLocal(false, 0, 0, &guestBridge, &err));
+        SendLoop(client, guestBridge, "via-relay", kGuestBridgeHost);
+        CHECK(RecvStr(revival) == "via-relay");
+        // 「続ける／やめる」が、相手に届く（中継）。古い・重複した知らせでは、戻らない
+        {
+            auto peerIs = [](UdpBridge& br, int round, int choice) {
+                int r = 0, ch = 0;
+                for (int i = 0; i < 100; ++i) { br.PeerChoice(&r, &ch); if (r == round && ch == choice) { return true; } std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+                return false;
+            };
+            auto helloIs = [](UdpBridge& br, int want) { for (int i = 0; i < 100; ++i) { if (br.PeerHello() == want) { return true; } std::this_thread::sleep_for(std::chrono::milliseconds(20)); } return false; };
+            CHECK(a.PeerHello() == 0);
+            a.SendHello(false); CHECK(helloIs(b, 1));
+            b.SendHello(true); CHECK(helloIs(a, 2));
+            a.SendChoice(1, 0); CHECK(peerIs(b, 1, 0));
+            a.SendChoice(1, 1); CHECK(peerIs(b, 1, 1));
+            b.SendChoice(1, 2); CHECK(peerIs(a, 1, 2));
+            a.SendChoice(1, 0); a.SendChoice(2, 0); CHECK(peerIs(b, 2, 0));
+            a.SendChoice(1, 2); std::this_thread::sleep_for(std::chrono::milliseconds(200)); CHECK(peerIs(b, 2, 0));
+        }
+        closesocket(revival);
+        closesocket(client);
+        // 登録に失敗（キー違い）→ 失敗
+        UdpBridge c;
+        CHECK(c.StartRemote(&err));
+        CHECK(c.ConnectPeer(nullptr, serverAddr, "wrong-key", 600, true) == RouteKind::Failed);
+    }
+    stopServer = true;
+    serverThread.join();
+    closesocket(server);
+}
+
+void TestSessionPoints()
+{
+    using namespace ranked;
+    Session s;
+    s.SetAbortOnStart(false);
+    s.OnConnecting(); s.OnConnected();
+    s.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m1\",\"role\":\"host\",\"mode\":\"ranked\",\"opponent\":{\"name\":\"B\",\"rank\":\"3dan\"}}", 0);
+    s.Accept();
+    s.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m1\",\"role\":\"host\",\"mode\":\"ranked\",\"relayKey\":\"k\"}", 0);
+    CHECK(!s.View(0).myRankKnown && !s.View(0).pointsDeltaKnown);
+    const char* g1 = "{\"type\":\"game.result\",\"matchId\":\"m1\",\"gameNo\":1,\"profile\":{\"placement\":false,\"rank\":{\"tier\":12,\"name\":\"2dan\",\"points\":57}},\"change\":{\"pointsDelta\":12}}";
+    s.OnMessage(g1, 0);
+    s.OnMessage(g1, 0);   // 同じ知らせが2回: 足すのは1回
+    SessionView v = s.View(0);
+    CHECK(v.myRankKnown && !v.myPlacement && v.myRankName == "2dan" && v.myPoints == 57 && v.pointsDeltaKnown && v.pointsDelta == 12 && v.offer.opponentRank == "3dan");
+    {
+        // 新しい称号（サーバーは1度しか知らせない）: ためておいて、取り出すと空になる。同じ id は1つにまとめる
+        s.OnMessage("{\"type\":\"game.result\",\"matchId\":\"m1\",\"gameNo\":2,\"newTitles\":[\"rank_2dan\",\"veteran_char\"]}", 0);
+        s.OnMessage("{\"type\":\"game.result\",\"matchId\":\"m1\",\"gameNo\":2,\"newTitles\":[\"rank_2dan\",7,\"\"]}", 0);
+        const std::vector<std::string> nt = s.TakeNewTitles();
+        CHECK(nt.size() == 2 && nt[0] == "rank_2dan" && nt[1] == "veteran_char");
+        CHECK(s.TakeNewTitles().empty());
+    }
+    s.OnMessage("{\"type\":\"match.result\",\"matchId\":\"m1\",\"won\":false,\"score\":{\"host\":1,\"guest\":2},\"profile\":{\"placement\":false,\"rank\":{\"tier\":12,\"name\":\"2dan\",\"points\":39}},"
+                "\"gameResults\":[{\"gameNo\":1,\"change\":{\"pointsDelta\":12}},{\"gameNo\":2,\"change\":{\"pointsDelta\":-9}},{\"gameNo\":3,\"change\":{\"pointsDelta\":-9}}]}", 0);
+    v = s.View(0);
+    CHECK(v.myPoints == 39 && v.pointsDeltaKnown && v.pointsDelta == -6);
+    CHECK(s.EndedByResult() == 1 && s.TakeMatchEnded() && s.EndedByResult() == 0 && s.LastEndKind() == 1);
+    {
+        // 自分がやめた（時間切れを含む）: 結果を待たずに終わるが、「やめた」と分かる（画面を残すかどうかを、決められる）
+        Session q;
+        q.SetAbortOnStart(false);
+        q.OnConnecting(); q.OnConnected();
+        q.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m9\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"B\"}}", 0);
+        q.Accept();
+        q.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m9\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+        q.MatchConnected();
+        CHECK(q.MatchLeave() && q.EndedByResult() == 3 && q.TakeMatchEnded() && q.LastEndKind() == 3);
+    }
+    // フリー・認定戦: 増減なし
+    s.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m2\",\"role\":\"guest\",\"mode\":\"free\",\"opponent\":{\"name\":\"B\"}}", 0);
+    s.Accept();
+    s.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m2\",\"role\":\"guest\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+    CHECK(!s.View(0).myRankKnown && !s.View(0).pointsDeltaKnown && s.View(0).pointsDelta == 0);
+    s.OnMessage("{\"type\":\"game.result\",\"matchId\":\"m2\",\"gameNo\":1,\"profile\":{\"placement\":true,\"rank\":null}}", 0);
+    CHECK(s.View(0).myRankKnown && s.View(0).myPlacement && !s.View(0).pointsDeltaKnown);
+}
+
+// 待っていないスレッドを持ったまま壊しても、強制終了にならない（std::thread のままだと、ここで abort する）
+void TestExitSafeThread()
+{
+    {
+        ranked::ExitSafeThread t;
+        CHECK(!t.joinable());
+        t = std::thread([]() {});
+        CHECK(t.joinable());
+    }
+    {
+        ranked::ExitSafeThread t;
+        t = std::thread([]() {});
+        t.join();
+        CHECK(!t.joinable());
+    }
+}
+
+void TestResultGate()
+{
+    using namespace ranked;
+    ResultGate a, b;
+    // 対応していない相手: 何も消さない
+    CHECK(!a.OnFrame(3, false) && !a.OnFrame(5, false) && !a.Held());
+    CHECK(!a.OnFrame(5, true) && !a.Held());      // 途中で対応が分かっても、その回は、残さない（2台で食い違わないように）
+    CHECK(!a.OnFrame(1, true));
+    a.Reset();
+    // 2台が、同じ画面の並びで、同じフレームだけ消す（分かった時刻が違っていても）
+    int cleared = 0;
+    for (int i = 0; i < 400; ++i)
+    {
+        const int screen = i < 50 ? 3 : i < 250 ? 5 : 1;
+        const bool ca = a.OnFrame(screen, i >= 10), cb = b.OnFrame(screen, i >= 40);
+        CHECK(ca == cb);
+        if (ca) { ++cleared; }
+        if (i == 50) { CHECK(a.Held() && a.InGuard()); }
+        if (i == 200) { CHECK(a.Held() && !a.InGuard() && !ca); }
+    }
+    CHECK(cleared == ResultGate::kGuardFrames + ResultGate::kAfterFrames && !a.Held());
+}
+
+void TestBetween()
+{
+    using namespace ranked;
+    int r = 0, ch = 0;
+    CHECK(ParseChoicePayload(BuildChoicePayload(12, 2), &r, &ch) && r == 12 && ch == 2);
+    for (const char* bad : {"", "C", "C:1", "C0:1", "C1:3", "C1:", "C1:11", "Cx:1", "C1234:1", "D1:1"}) { CHECK(!ParseChoicePayload(bad, &r, &ch)); }
+
+    BetweenSync s;
+    CHECK(!s.IsOpen() && !s.TakeSend(100));
+    s.Open(1, 1000);
+    CHECK(s.IsOpen() && s.TakeSend(1000) && !s.TakeSend(1050) && s.TakeSend(1150) && s.SecondsLeft(1000) == 20 && s.SecondsLeft(21000) == 0);
+    s.Step(2000, 1, kBetweenContinue);                 // 相手だけ「続ける」: 自分が選ぶまで、閉じない
+    CHECK(s.IsOpen() && s.Peer() == kBetweenContinue);
+    s.Choose(kBetweenContinue, 3000);
+    s.Choose(kBetweenQuit, 3010);                      // 答えは、最初の1回だけ
+    CHECK(s.Mine() == kBetweenContinue);
+    s.Step(3020, 1, kBetweenContinue);
+    CHECK(!s.IsOpen() && s.TakeSend(3200) && !s.TakeSend(9000));   // 閉じたあとも、しばらく伝え続ける
+
+    s.Open(1, 1000); s.Choose(kBetweenContinue, 2000);
+    s.Step(15000, 1, kBetweenChoosing); CHECK(s.IsOpen());         // 相手が選んでいる間は、待つ
+    s.Step(16000, 1, kBetweenQuit); CHECK(s.IsOpen() && s.Peer() == kBetweenQuit);
+    s.Open(1, 1000); s.Choose(kBetweenContinue, 2000);
+    s.Step(4000, 0, 0); CHECK(s.IsOpen());
+    s.Step(5000, 0, 0); CHECK(!s.IsOpen());                        // 何も届かない（古い版）: 待ち続けない
+    s.Open(2, 1000); s.Choose(kBetweenContinue, 1100);
+    s.Step(1200, 1, kBetweenContinue); CHECK(s.IsOpen() && s.Peer() == kBetweenUnknown);   // 前の回の答えは、使わない
+    s.Open(1, 1000); s.Step(1100, 2, kBetweenChoosing); CHECK(s.Peer() == kBetweenContinue);
+}
+
+void TestNews()
+{
+    using namespace ranked;
+    NewsDoc d;
+    // Google ドキュメントをテキストで取り出した形: 先頭に BOM、行末は CRLF、段落の間に空行
+    const std::string doc = "\xEF\xBB\xBF// 書く人向けの説明\r\n// もう1行\r\n\r\n\r\n\xE2\x96\xA0 2026-12-25 見出し\r\n本文の1行目\r\n\r\n\r\n本文の2行目  \r\n\r\n";
+    CHECK(ParseNews(doc, &d));
+    CHECK(d.lines.size() == 4);
+    CHECK(d.lines.size() == 4 && d.lines[0].heading && d.lines[0].text == "2026-12-25 見出し");
+    CHECK(d.lines.size() == 4 && !d.lines[1].heading && d.lines[1].text == "本文の1行目");
+    CHECK(d.lines.size() == 4 && d.lines[2].text.empty());                       // 続いた空行は、1行に
+    CHECK(d.lines.size() == 4 && d.lines[3].text == "本文の2行目");                // 行末の空白は取る。末尾の空行は捨てる
+    CHECK(d.hash != 0);
+    const uint64_t h1 = d.hash;
+    // 説明の行だけを書き換えても、指紋は変わらない（NEW の印を出し直さない）。本文が変われば、変わる
+    NewsDoc e;
+    CHECK(ParseNews("// 別の説明\n\xE2\x96\xA0 2026-12-25 見出し\n本文の1行目\n\n本文の2行目\n", &e) && e.hash == h1);
+    CHECK(ParseNews("\xE2\x96\xA0 2026-12-25 見出し\n本文の1行目\n\n本文の2行目!\n", &e) && e.hash != h1 && e.hash != 0);
+    // 出す内容が無い: 読めた扱いで、行なし・指紋 0
+    CHECK(ParseNews("", &e) && e.lines.empty() && e.hash == 0);
+    CHECK(ParseNews("// 説明だけ\n\n   \n", &e) && e.lines.empty() && e.hash == 0);
+    // 文書ではないもの（HTML・大きすぎるもの）は、使わない
+    CHECK(!ParseNews("<!DOCTYPE html><html><body>Sign in</body></html>", &e));
+    CHECK(!ParseNews("\r\n  <html>", &e));
+    CHECK(!ParseNews(std::string(kNewsMaxBytes + 1, 'a'), &e));
+    CHECK(!ParseNews("x", nullptr));
+    // 長い行は、文字の途中で切らない（「あ」= 3 バイト）
+    std::string longLine;
+    for (int i = 0; i < 400; ++i) { longLine += "\xE3\x81\x82"; }
+    CHECK(ParseNews(longLine, &e) && e.lines.size() == 1 && e.lines[0].text.size() == kNewsMaxLineBytes && e.lines[0].text.size() % 3 == 0);
+    // 見出しの印だけの行は、出さない。全角の空白も、前後から取る
+    CHECK(ParseNews("\xE2\x96\xA0\n\xE3\x80\x80本文\xE3\x80\x80\n", &e) && e.lines.size() == 1 && !e.lines[0].heading && e.lines[0].text == "本文");
+    // 行が多すぎるときは、上限で止める
+    std::string many;
+    for (int i = 0; i < 1000; ++i) { many += "a\n"; }
+    CHECK(ParseNews(many, &e) && e.lines.size() == kNewsMaxLines);
+}
+
+void TestModUpdater()
+{
+    using namespace ranked::modupdate;
+    CHECK(CompareVersions("0.1.1", "0.1.0") > 0);
+    CHECK(CompareVersions("0.10.0", "0.9.9") > 0);
+    CHECK(CompareVersions("1.0", "1.0.0") == 0);
+    CHECK(CompareVersions("0.1.0", "0.1.1") < 0);
+
+    const std::string prefix = AllowedPrefix("");
+    CHECK(prefix == "https://github.com/aikatsu-oji/efz-rank-alpha/releases/download/");
+    const std::string dll = prefix + "mod-v0.1.2/efz_rank_mod.dll", sha = prefix + "mod-v0.1.2/efz_rank_mod.dll.sha256";
+    auto rel = [&](const std::string& tag, const std::string& dllUrl, const std::string& shaUrl, const std::string& extra = "") {
+        return std::string("{\"tag_name\":\"") + tag + "\"," + extra + "\"assets\":[{\"name\":\"efz_rank_mod.dll\",\"browser_download_url\":\"" + dllUrl
+            + "\"},{\"name\":\"efz_rank_mod.dll.sha256\",\"browser_download_url\":\"" + shaUrl + "\"}]}";
+    };
+    Release r;
+    // 新しい版を選ぶ（古い版・ランチャーのリリース・下書き・許可されていない URL・アセット不足は、飛ばす）
+    const std::string list = "[" + rel("mod-v0.1.2", dll, sha) + "," + rel("mod-v0.1.1", prefix + "mod-v0.1.1/efz_rank_mod.dll", prefix + "mod-v0.1.1/efz_rank_mod.dll.sha256")
+        + "," + rel("v0.3.9", prefix + "v0.3.9/efz_rank_mod.dll", prefix + "v0.3.9/efz_rank_mod.dll.sha256")
+        + "," + rel("mod-v0.9.0", "https://evil.example/efz_rank_mod.dll", sha)
+        + "," + rel("mod-v0.8.0", dll, sha, "\"draft\":true,")
+        + ",{\"tag_name\":\"mod-v0.7.0\",\"assets\":[{\"name\":\"efz_rank_mod.dll\",\"browser_download_url\":\"" + dll + "\"}]}]";
+    CHECK(FindUpdate(list, "0.1.0", prefix, &r));
+    CHECK(r.version == "0.1.2" && r.dllUrl == dll && r.shaUrl == sha);
+    CHECK(!FindUpdate(list, "0.1.2", prefix, &r));        // もう最新
+    CHECK(!FindUpdate("not json", "0.1.0", prefix, &r));
+    CHECK(!FindUpdate("{}", "0.1.0", prefix, &r));
+
+    std::string hex;
+    const std::string h64(64, 'A');
+    CHECK(ParseSha256(h64 + "  efz_rank_mod.dll\n", &hex) && hex == std::string(64, 'a'));
+    CHECK(!ParseSha256("zz", &hex));
+    CHECK(!ParseSha256(std::string(63, 'a'), &hex));
+    CHECK(Sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // 入れ替え: 元を「.old」に退避して、新しいものを置く。残りは、起動時に消える
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring dir = std::wstring(tmp) + L"efz_modupdate_test_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring path = dir + L"\\efz_rank_mod.dll";
+    auto writeFile = [](const std::wstring& p, const std::string& d) { HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); DWORD n = 0; WriteFile(f, d.data(), static_cast<DWORD>(d.size()), &n, nullptr); CloseHandle(f); };
+    auto readFile = [](const std::wstring& p) { std::string out; HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); if (f == INVALID_HANDLE_VALUE) { return std::string("<missing>"); } char b[256]; DWORD n = 0; while (ReadFile(f, b, sizeof(b), &n, nullptr) && n > 0) { out.append(b, n); } CloseHandle(f); return out; };
+    writeFile(path, "MZ-old");
+    const std::string newDll = "MZ-new-dll-bytes";
+    const std::string newSha = Sha256Hex(newDll);
+    Release rr; rr.version = "0.1.2"; rr.dllUrl = dll; rr.shaUrl = sha;
+    std::string err;
+    Fetcher good = [&](const std::string& url, std::string* body) { if (url == sha) { *body = newSha + "  efz_rank_mod.dll\n"; return true; } if (url == dll) { *body = newDll; return true; } return false; };
+    CHECK(Install(good, rr, path, &err));
+    CHECK(readFile(path) == newDll);
+    CHECK(readFile(path + L".old") == "MZ-old");
+    // ハッシュが違えば、入れ替えない
+    Fetcher bad = [&](const std::string& url, std::string* body) { if (url == sha) { *body = std::string(64, '0'); return true; } if (url == dll) { *body = "MZ-tampered"; return true; } return false; };
+    CHECK(!Install(bad, rr, path, &err) && err == "hash mismatch");
+    CHECK(readFile(path) == newDll);
+    // 取れなければ、入れ替えない
+    Fetcher none = [](const std::string&, std::string*) { return false; };
+    CHECK(!Install(none, rr, path, &err));
+    CHECK(readFile(path) == newDll);
+    // Check: 通信が失敗なら false、成功で新しい版なし/ありを返す
+    bool newer = true;
+    CHECK(!Check(none, "0.1.0", "", &newer, &rr, &err) && !newer);
+    Fetcher listFetch = [&](const std::string& url, std::string* body) { if (url == ReleasesUrl("")) { *body = list; return true; } return false; };
+    CHECK(Check(listFetch, "0.1.0", "", &newer, &rr, &err) && newer && rr.version == "0.1.2");
+    CHECK(Check(listFetch, "0.1.2", "", &newer, &rr, &err) && !newer);
+    CleanupLeftovers(path);
+    CHECK(readFile(path + L".old") == "<missing>");
+    DeleteFileW(path.c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+int main()
+{
+    TestJson();
+    TestModUpdater();
+    TestSessionStage4();
+    TestUdpBridge();
+    TestBetween();
+    TestNews();
+    TestResultGate();
+    TestExitSafeThread();
+    TestSessionPoints();
+    TestSession();
+    TestWebSocket();
+    TestWsRequestCarriesVersion();
+    TestStats();
+    TestLeaderboardAndProfile();
+    TestUrlGuard();
+    TestConfig();
+    TestProfileDetail();
+    TestMyReplays();
+    if (g_fail == 0) { std::printf("ranked_tests: すべて成功\n"); return 0; }
+    std::printf("ranked_tests: %d 件、失敗\n", g_fail);
+    return 1;
+}

@@ -1,0 +1,17 @@
+# Several sources with Japanese comments only compile correctly with CRLF.
+*.cpp text eol=crlf
+*.h text eol=crlf
+*.rc text eol=crlf
+*.bat text eol=crlf
+CMakeLists.txt text eol=crlf
+*.json text
+*.md text
+*.demo binary
+*.dat binary
+*.DAT binary
+*.png binary
+*.jpg binary
+*.bmp binary
+*.ttf binary
+*.wav binary
+*.mp3 binary
