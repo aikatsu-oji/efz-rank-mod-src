@@ -2,6 +2,7 @@
 #include "trial/trial_launch.h"
 
 #include "trial/trial_runtime.h"
+#include "trial/combo_trial.h"
 #include "netplay/bridge/frontend_return.h"
 #include "netplay/hooks/menu_query.h"
 #include "netplay/core/ranked_menu.h"
@@ -27,10 +28,13 @@ constexpr int kTitlePractice = 3;
 constexpr int kInH = 12, kInV = 14, kInOk = 16;
 // キャラクター選択の画面のオブジェクト（画面の表の 1 番目）の中の、2P 側のカーソル（include/netplay/core/constants.h と同じ値）
 constexpr int kOffSelectP2Col = 1337, kOffSelectP2Row = 1339;
+// 1P 側のカーソルと、そのキャラ番号（実機で確認: 2026-12-24）
+constexpr int kOffSelectP1Col = 1336, kOffSelectP1Row = 1338, kOffSelectP1Char = 1340;
 // 選ぶ段階（SteerOpponent の説明を参照）
 constexpr int kOffSelectStage = 1182;
-// コンボトライアルの相手: 長森（マス目の左上）。お手本は、すべて、この相手で作って確かめてある。
+// コンボトライアルの相手: 既定は、長森（マス目の左上）。お手本は、決まった相手で作って確かめてある。
 // 相手が変わると、入らないコンボがある（長森の上級1は、茜には着地後の近中が届かない。実機で確認: 2026-12-24）ので、相手は選ばせない（ユーザーの決定）。
+// お題のファイルが相手を決めているキャラ（"opponent"。例: みさき = 寝ている名雪）は、その相手にする（runtime::OpponentCellForNumber）。
 constexpr uint8_t kOpponentCol = 0, kOpponentRow = 0;
 
 bool Read(uintptr_t addr, void* dst, size_t n)
@@ -65,12 +69,22 @@ void SteerOpponent(void* gameSystem)
         || !Read(obj + kOffSelectStage, &stage, 1)) { return; }
     if (col > 2 || row > 15) { return; }
     uint8_t wantCol = kOpponentCol, wantRow = kOpponentRow;
-    { const int cell = runtime::TestOpponentCell(); if (cell >= 0) { wantCol = static_cast<uint8_t>(cell % 16); wantRow = static_cast<uint8_t>(cell / 16); } }
-    if (col != s_lastCol || row != s_lastRow || stage != s_lastStage)
+    // 自キャラ: 1P 側のカーソルのマス（選んでいる間も、決めたあとも、そこにある）。ランダムのマスなどで分からなければ、キャラ番号で見る
+    uint8_t myCol = 255, myRow = 255, myNumber = 255;
+    Read(obj + kOffSelectP1Col, &myCol, 1); Read(obj + kOffSelectP1Row, &myRow, 1); Read(obj + kOffSelectP1Char, &myNumber, 1);
     {
-        s_lastCol = col; s_lastRow = row; s_lastStage = stage;
-        mod::Log("trial_launch: opponent cursor at col %d row %d (want %d, %d), select stage %d", static_cast<int>(col), static_cast<int>(row),
-                 static_cast<int>(wantCol), static_cast<int>(wantRow), static_cast<int>(stage));
+        const SelectCell* const mine = FindSelectCellAt(myCol, myRow);
+        const int cell = runtime::OpponentCellForNumber(mine != nullptr ? mine->number : static_cast<int>(myNumber));
+        if (cell >= 0) { wantCol = static_cast<uint8_t>(cell % 16); wantRow = static_cast<uint8_t>(cell / 16); }
+    }
+    { const int cell = runtime::TestOpponentCell(); if (cell >= 0) { wantCol = static_cast<uint8_t>(cell % 16); wantRow = static_cast<uint8_t>(cell / 16); } }
+    static int s_lastMine = -1, s_lastWant = -1;
+    const int mineKey = myCol + myRow * 16 + myNumber * 256, wantKey = wantCol + wantRow * 16;
+    if (col != s_lastCol || row != s_lastRow || stage != s_lastStage || mineKey != s_lastMine || wantKey != s_lastWant)
+    {
+        s_lastCol = col; s_lastRow = row; s_lastStage = stage; s_lastMine = mineKey; s_lastWant = wantKey;
+        mod::Log("trial_launch: opponent cursor at col %d row %d (want %d, %d), select stage %d, own cursor col %d row %d number %d", static_cast<int>(col), static_cast<int>(row),
+                 static_cast<int>(wantCol), static_cast<int>(wantRow), static_cast<int>(stage), static_cast<int>(myCol), static_cast<int>(myRow), static_cast<int>(myNumber));
     }
     // 段階（実機で確認: 2026-12-24）: 5 = 画面が出るところ、0 = 自キャラを選んでいる、1 → 3 = 自キャラのカラーを選んでいる（1P の左右で切り替え、決定で確定）、
     // 6 = 相手のキャラを選んでいる（1P 側の入力で動かす）、7 = 相手のカラー、4 = 両方決まって、開始の決定を待っている（ここでも、1P の決定が要る）。

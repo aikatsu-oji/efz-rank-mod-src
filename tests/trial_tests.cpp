@@ -367,9 +367,33 @@ void TestPadKeys()
     CHECK(FindPadKey("A") == nullptr && FindPadKey("START") == nullptr && FindPadKey("") == nullptr);
 }
 
+void TestSelectCells()
+{
+    CHECK(FindSelectCellByName("nagamori") != nullptr && FindSelectCellByName("nagamori")->col == 0 && FindSelectCellByName("nagamori")->row == 0);
+    CHECK(FindSelectCellByName("Nayuki") != nullptr && FindSelectCellByName("Nayuki")->number == 10 && FindSelectCellByName("nayuki")->col == 1 && FindSelectCellByName("nayuki")->row == 2);
+    CHECK(FindSelectCellByNumber(7) == FindSelectCellByName("misaki") && FindSelectCellAt(0, 1) == FindSelectCellByName("misaki"));
+    CHECK(FindSelectCellAt(1, 7) == nullptr && FindSelectCellAt(3, 0) == nullptr && FindSelectCellByNumber(255) == nullptr && FindSelectCellByName("") == nullptr);
+    {
+        // マスと番号は、どれも1回ずつ
+        int cells = 0;
+        for (int row = 0; row < 8; ++row) { for (int col = 0; col < 3; ++col) { const SelectCell* c = FindSelectCellAt(col, row); if (c != nullptr) { ++cells; CHECK(FindSelectCellByNumber(c->number) == c && FindSelectCellByName(c->name) == c); } } }
+        CHECK(cells == 23);
+    }
+    {
+        // 相手は、ファイル全体に書く。書いていなければ、空（既定の相手）
+        std::vector<Trial> list;
+        std::string err;
+        CHECK(ParseTrials("{\"character\":\"misaki\",\"opponent\":\"nayuki\",\"trials\":[{\"id\":\"m1\",\"steps\":[{\"move\":1}]}]}", &list, &err));
+        CHECK(list.size() == 1 && list[0].opponent == "nayuki");
+        CHECK(ParseTrials("{\"character\":\"akane\",\"trials\":[{\"id\":\"a1\",\"steps\":[{\"move\":1}]}]}", &list, &err));
+        CHECK(list.size() == 1 && list[0].opponent.empty());
+    }
+}
+
 int main()
 {
     TestPadKeys();
+    TestSelectCells();
     TestComboStats();
     TestSuccess();
     TestFailures();

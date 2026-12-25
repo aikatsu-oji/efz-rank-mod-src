@@ -422,6 +422,7 @@ bool ParseTrials(const std::string& jsonText, std::vector<Trial>* out, std::stri
     const ranked::json::Value* list = root.Find("trials");
     if (list == nullptr || !list->IsArray()) { return fail("\"trials\" is missing"); }
     const std::string fileChar = root.StringOr("character");
+    const std::string fileOpponent = root.StringOr("opponent");
     std::vector<Trial> result;
     for (const ranked::json::Value& t : list->array)
     {
@@ -434,6 +435,7 @@ bool ParseTrials(const std::string& jsonText, std::vector<Trial>* out, std::stri
         if (trial.minDamage < 0) { trial.minDamage = 0; }
         trial.note = t.StringOr("note");
         trial.start = t.StringOr("start");
+        trial.opponent = t.StringOr("opponent", fileOpponent);
         {
             const ranked::json::Value* lv = t.Find("level");
             if (lv != nullptr && lv->type == ranked::json::Value::Type::Number) { trial.level = static_cast<int>(lv->number); }
@@ -639,6 +641,41 @@ const PadKey* FindPadKey(const std::string& name)
     if (up == "SELECT") { up = "BACK"; }
     if (up == "NONE") { up = "None"; }
     for (const PadKey& k : kKeys) { if (up == k.name) { return &k; } }
+    return nullptr;
+}
+
+namespace
+{
+// マスの並びと、キャラ番号は、実機のキャラクター選択で読んだもの（2026-12-24）
+const SelectCell kSelectCells[] = {
+    {"nagamori", 6, 0, 0}, {"nanase", 0, 1, 0},    {"akane", 4, 2, 0},
+    {"misaki", 7, 0, 1},   {"mayu", 5, 1, 1},      {"mio", 11, 2, 1},
+    {"ayu", 1, 0, 2},      {"nayuki", 10, 1, 2},   {"makoto", 3, 2, 2},
+    {"shiori", 8, 0, 3},   {"mai", 2, 1, 3},       {"sayuri", 9, 2, 3},
+    {"misuzu", 23, 0, 4},  {"kano", 20, 1, 4},     {"minagi", 21, 2, 4},
+    {"ikumi", 14, 0, 5},   {"exnanase", 12, 1, 5}, {"mizukab", 18, 2, 5},
+    {"nayukib", 17, 0, 6}, {"mishio", 15, 1, 6},   {"kaori", 13, 2, 6},
+    {"akiko", 16, 0, 7},                           {"kanna", 19, 2, 7},
+};
+}
+
+const SelectCell* FindSelectCellByName(const std::string& name)
+{
+    std::string low;
+    for (char ch : name) { low.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch); }
+    for (const SelectCell& c : kSelectCells) { if (low == c.name) { return &c; } }
+    return nullptr;
+}
+
+const SelectCell* FindSelectCellByNumber(int number)
+{
+    for (const SelectCell& c : kSelectCells) { if (number == c.number) { return &c; } }
+    return nullptr;
+}
+
+const SelectCell* FindSelectCellAt(int col, int row)
+{
+    for (const SelectCell& c : kSelectCells) { if (col == c.col && row == c.row) { return &c; } }
     return nullptr;
 }
 }

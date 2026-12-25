@@ -69,6 +69,7 @@ std::atomic<bool> g_visible{false};
 bool g_loaded = false;
 Offsets g_off;
 std::vector<Trial> g_all, g_list;   // 読み込んだ全部 / いまのキャラ向け
+std::atomic<int> g_opponentCell[32];   // 自キャラの番号ごとの、相手のマス + 1（0 = 決めていない）。読み込みのときに作り、入力のフックから読む
 std::string g_listChar;
 size_t g_sel = 0;
 Judge g_judge;
@@ -384,6 +385,21 @@ void LoadOnce()
             for (const RosterEntry& e : g_chars) { if (_stricmp(e.key.c_str(), t.character.c_str()) == 0) { known = true; break; } }
             if (!known) { RosterEntry e; e.key = t.character; g_chars.push_back(e); }
         }
+    }
+    for (const Trial& t : g_all)
+    {
+        // 相手を決めているキャラ（お題のファイルの "opponent"）。キャラごとに、最初に見つけたもの
+        if (t.opponent.empty() || t.character.empty()) { continue; }
+        const SelectCell* const me = FindSelectCellByName(t.character);
+        const SelectCell* const opp = FindSelectCellByName(t.opponent);
+        if (me == nullptr || opp == nullptr || me->number < 0 || me->number >= 32)
+        {
+            mod::Log("combo_trial: the opponent '%s' of '%s' is not a known character - ignored", t.opponent.c_str(), t.character.c_str());
+            continue;
+        }
+        if (g_opponentCell[me->number].load() != 0) { continue; }
+        g_opponentCell[me->number] = opp->col + opp->row * 16 + 1;
+        mod::Log("combo_trial: the opponent for '%s' is '%s' (col %d, row %d)", me->name, opp->name, opp->col, opp->row);
     }
     mod::Log("combo_trial: loaded %d trial(s) from %d file(s) and %d list(s) of the pack, %d bad; offsets move=0x%X hp=0x%X hitCount=%d", static_cast<int>(g_all.size()), files, packed, bad,
              g_off.move, g_off.hp, g_off.hitCount);
@@ -1615,6 +1631,11 @@ void SelectFailed(const char* why)
 int TestOpponentCell()
 {
     return g_testOpponent.load();
+}
+
+int OpponentCellForNumber(int number)
+{
+    return number >= 0 && number < 32 ? g_opponentCell[number].load() - 1 : -1;
 }
 
 bool TestPickPending()

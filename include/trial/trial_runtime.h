@@ -76,6 +76,7 @@ bool AwaitingBattle();                 // キャラクター選択に着いて�
 void SelectArrived();                  // キャラクター選択に着いた（ここからは、利用者が選ぶ）
 void SelectFailed(const char* why);    // 進められなかった。理由を、表示に出す
 int TestOpponentCell();                // 試験用の台本（opp:）: 相手のマス（列 + 行 * 16）。-1 = 既定
+int OpponentCellForNumber(int number); // そのキャラ番号の自キャラに、お題のファイルが決めている相手のマス（列 + 行 * 16）。決めていなければ -1。安い（毎フレーム呼んでよい）
 bool TestPickPending();                // 試験用の台本（EFZ_TRIAL_TEST の pick）: キャラクター選択で、決定を押し続ける
 char TestSelectNext();                 // 試験用の台本（sel:）: キャラクター選択で、次に押すもの（無ければ 0）
 bool MenuOpen();              // 安い。毎フレーム呼んでよい

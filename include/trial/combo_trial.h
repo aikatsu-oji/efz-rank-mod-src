@@ -31,6 +31,7 @@ struct Trial
     int level = 1;            // 難易度: 1 = 初級、2 = 中級、3 = 上級（一覧のタブと、札の色に使う）
     std::string note;         // 一覧の右側に出す説明（1〜3行）。空でもよい
     std::string start;        // 始める位置: ""（= "center"。画面の中央で、近い距離）/ "corner"（相手が画面端）/ "far"（離れた位置）
+    std::string opponent;     // 相手のキャラの内部名（例: "nayuki"）。空 = 既定の相手（長森）。相手は、キャラクター選択で決まるので、キャラごとに1つ
 };
 
 // 1フレーム分の、ゲームの状態
@@ -143,6 +144,8 @@ private:
 //     "steps": [ { "label": "5A", "move": 200 }, { "label": "236B", "moves": [260, 261], "hits": 2 } ] } ] }
 // "character" は、ファイル全体にも、お題ごとにも書ける（お題ごとのほうが優先）。
 // "level" は、"beginner" / "intermediate" / "advanced"、または 1〜3。無ければ 1（初級）。
+// "opponent" は、相手のキャラの内部名（ファイル全体に書く。例: "nayuki"）。無ければ、既定の相手（長森）。
+// そのキャラのお手本を、どの相手で作って確かめたか、に合わせる（相手が変わると、入らないコンボがある）。
 bool ParseTrials(const std::string& jsonText, std::vector<Trial>* out, std::string* error);
 // 1つのお題を、上の形のファイルとして書き出す（記録したコンボの保存用）
 std::string SerializeTrialFile(const Trial& trial);
@@ -190,4 +193,10 @@ std::vector<InputToken> TokenizeInput(const std::string& input);
 // "None" は、使わない（xinput = 0）。決定・キャンセル（A / B）と、一覧を開く START は、選べない。
 struct PadKey { const char* name; unsigned xinput; int code; const char* label; };
 const PadKey* FindPadKey(const std::string& name);   // 大文字・小文字は区別しない。知らない名前は nullptr
+
+// キャラクター選択のマス目（3列 × 8行。実機で確認: 2026-12-24）。name は、お題のファイルで使う内部名、number は、ゲームの中のキャラ番号
+struct SelectCell { const char* name; int number; int col; int row; };
+const SelectCell* FindSelectCellByName(const std::string& name);   // 大文字・小文字は区別しない。知らない名前は nullptr
+const SelectCell* FindSelectCellByNumber(int number);
+const SelectCell* FindSelectCellAt(int col, int row);               // ランダムのマス（1, 7）と、範囲の外は nullptr
 }
