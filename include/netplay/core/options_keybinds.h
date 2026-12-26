@@ -16,6 +16,8 @@ std::string DisplayNameForDik(int dik);
 // are reported with *blocked = true (and nothing is stored). Returns true when a key was pressed.
 bool TryCaptureDik(std::array<uint8_t, 256>* keyDown, int* outDik, bool* blocked);
 int VirtualKeyForBindingValue(const std::string& value);
+// The DirectInput scan code of a keyboard binding value (DIK_xxx). 0 = not a keyboard key.
+int DikForBindingValue(const std::string& value);
 std::string NormalizeBindingValue(const std::string& value);
 std::string FormatBindingValue(const std::string& value);
 void PrimePadButtonState(std::array<uint32_t, 32>* buttonsDown);

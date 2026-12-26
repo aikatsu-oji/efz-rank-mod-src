@@ -33,6 +33,11 @@ bool SavePadMap(const PadMap& map);
 // ゲームの入力（1P・2P の方向とボタン）に割り当ててある、パッドのボタン: bit (番号 - 1)。KEY.ini（選んでいる設定）と、[PadBindings] の両方。
 // 1 秒おきに読み直す（コンボトライアルが、対戦で使うボタンを、切り替えやリセットに使わないため）
 uint32_t BoundPadButtons();
+// ゲームの入力に割り当ててある、キーボードのキー（KEY.ini の、選んでいる設定）: player * 8 + slot。割り当てていなければ -1。1 秒おきに読み直す
+int BoundKeyboardSlot(int dik);
+void BoundKeyboardKeys(uint8_t* out16);     // 同じもの: 16 項目（player * 8 + slot）の走査コード。キーボードでない項目・空の項目は 0
+// パッドのボタン（番号 1〜16）が割り当ててある、ゲームの項目: player * 8 + slot。無ければ -1（KEY.ini と [PadBindings] の両方。1 秒おきに読み直す）
+int BoundPadSlot(int code);
 void SetActivePadMap(const PadMap& map);    // 入力のフックが使う割り当て（毎フレーム足し合わせる）
 void ApplyPadLayer(void* gameSystem);       // （使わない。以前の方式: ゲームの入力欄へ直接足す。対戦画面では届かなかった）
 
@@ -52,8 +57,11 @@ void TapeRecordStart();                     // 記録を始める（前の記録
 void TapeRecordStop();
 std::vector<uint8_t> TapeRecorded();        // これまでの記録の写し
 bool TapeRecordOverflowed();                // 長すぎて、記録を打ち切った
-bool TapeCanPlay();                         // 1P の方向と A B C に、キーボードのキーが割り当たっている（無いと、再生できない）
-bool TapeCanPlayP2();                       // 2P にも、キーボードのキーが割り当たっている（相手の入力があるお手本に要る）
+// 再生は、キーボードのキーを押した形で行う。パッドに置いた項目・空の項目は、再生の間だけ、ゲームの中の割り当ての表を、予約のキーに書き替えて押し、
+// 終わったら元に戻す（KEY.ini には触らない。表が KEY.ini と食い違うときは、書き替えず、その項目は押せない）。
+bool TapeCanPlay();                         // 1P の方向と A B C を、押せる（キーボードのキーがある。または、表を書き替えられる）
+bool TapeCanPlayP2();                       // 2P も、押せる（相手の入力があるお手本に要る）
+uint32_t TapePatchedSlots();                // いま書き替えている項目: bit (player * 8 + slot)。0 = 書き替えていない
 bool TapePlay(const std::vector<uint8_t>& frames, const std::vector<uint8_t>& framesP2 = std::vector<uint8_t>());
 void TapeStop();
 bool TapePlaying();

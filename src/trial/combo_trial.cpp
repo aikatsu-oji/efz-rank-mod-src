@@ -632,16 +632,102 @@ const PadKey* FindPadKey(const std::string& name)
 {
     static const PadKey kKeys[] = {
         {"LB", 0x0100, 5, "L"}, {"RB", 0x0200, 6, "R"}, {"BACK", 0x0020, 7, "BACK"}, {"X", 0x4000, 3, "X"}, {"Y", 0x8000, 4, "Y"},
-        {"L3", 0x0040, 9, "L3"}, {"R3", 0x0080, 10, "R3"}, {"None", 0, 0, ""},
+        {"L3", 0x0040, 9, "L3"}, {"R3", 0x0080, 10, "R3"}, {"LT", 0x10000, 11, "LT"}, {"RT", 0x20000, 12, "RT"}, {"None", 0, 0, ""},
     };
     std::string up;
     for (char ch : name) { up.push_back(ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : ch); }
     if (up == "L" || up == "L1") { up = "LB"; }
     if (up == "R" || up == "R1") { up = "RB"; }
+    if (up == "L2") { up = "LT"; }
+    if (up == "R2") { up = "RT"; }
     if (up == "SELECT") { up = "BACK"; }
     if (up == "NONE") { up = "None"; }
     for (const PadKey& k : kKeys) { if (up == k.name) { return &k; } }
     return nullptr;
+}
+
+TrialKeyPlan PlanTrialKeys(const TrialKeyWish& wish, const std::function<int(const std::string&)>& dikOf, const uint8_t* boundDik, int boundCount, uint32_t boundPadMask)
+{
+    TrialKeyPlan plan;
+    plan.keyPrev = wish.keyPrev; plan.keyNext = wish.keyNext; plan.keyReset = wish.keyReset; plan.keyDemo = wish.keyDemo;
+    const std::string none = "None";
+    // --- キーボード ---
+    auto keyBound = [&](const std::string& name)
+    {
+        if (name == none || name.empty()) { return false; }
+        const int dik = dikOf ? dikOf(name) : 0;
+        if (dik <= 0 || dik > 255 || boundDik == nullptr) { return false; }
+        for (int i = 0; i < boundCount; ++i) { if (boundDik[i] != 0 && boundDik[i] == dik) { return true; } }
+        return false;
+    };
+    std::vector<std::string> usedKeys;   // ほかの操作が使うキー（そのまま残すもの・移した先）
+    auto keyFree = [&](const std::string& name)
+    {
+        if (keyBound(name)) { return false; }
+        for (const std::string& u : usedKeys) { if (u == name) { return false; } }
+        return true;
+    };
+    const bool keyPair = wish.keyPrev != none && wish.keyNext != none;
+    const bool movePair = keyPair && (keyBound(wish.keyPrev) || keyBound(wish.keyNext));
+    const bool movePrev = !keyPair && keyBound(wish.keyPrev), moveNext = !keyPair && keyBound(wish.keyNext);
+    const bool moveReset = keyBound(wish.keyReset), moveDemo = keyBound(wish.keyDemo);
+    if (!movePair && !movePrev && wish.keyPrev != none) { usedKeys.push_back(wish.keyPrev); }
+    if (!movePair && !moveNext && wish.keyNext != none) { usedKeys.push_back(wish.keyNext); }
+    if (!moveReset && wish.keyReset != none) { usedKeys.push_back(wish.keyReset); }
+    if (!moveDemo && wish.keyDemo != none) { usedKeys.push_back(wish.keyDemo); }
+    static const char* const kKeyPairs[][2] = {{"DIK_7", "DIK_8"}, {"DIK_COMMA", "DIK_PERIOD"}, {"DIK_N", "DIK_M"}};
+    static const char* const kKeySingles[] = {"DIK_9", "DIK_6", "DIK_U", "DIK_V", "DIK_C", "DIK_MINUS"};   // 記号（/ など）は、案内の区切りと紛らわしいので、文字を先に
+    if (movePair)
+    {
+        plan.keyPrev = none; plan.keyNext = none; plan.moved |= 3u;
+        for (const auto& pr : kKeyPairs)
+        {
+            if (keyFree(pr[0]) && keyFree(pr[1])) { plan.keyPrev = pr[0]; plan.keyNext = pr[1]; usedKeys.push_back(pr[0]); usedKeys.push_back(pr[1]); break; }
+        }
+    }
+    auto moveKey = [&](std::string* slot, unsigned bit)
+    {
+        *slot = none; plan.moved |= bit;
+        for (const char* k : kKeySingles) { if (keyFree(k)) { *slot = k; usedKeys.push_back(k); break; } }
+    };
+    if (movePrev) { moveKey(&plan.keyPrev, 1u); }
+    if (moveNext) { moveKey(&plan.keyNext, 2u); }
+    if (moveReset) { moveKey(&plan.keyReset, 4u); }
+    if (moveDemo) { moveKey(&plan.keyDemo, 8u); }
+    // --- パッド ---
+    const PadKey padNone = *FindPadKey(none);
+    auto padOf = [&](const std::string& name) { const PadKey* k = FindPadKey(name); return k != nullptr ? *k : padNone; };
+    auto padBound = [&](const PadKey& k) { return k.xinput != 0 && k.code >= 1 && k.code <= 16 && (boundPadMask & (1u << (k.code - 1))) != 0; };
+    unsigned usedPad = 0;
+    auto padFree = [&](const PadKey& k) { return k.xinput != 0 && !padBound(k) && (usedPad & k.xinput) == 0; };
+    plan.padPrev = padOf(wish.padPrev); plan.padNext = padOf(wish.padNext); plan.padReset = padOf(wish.padReset);
+    const bool padPair = plan.padPrev.xinput != 0 && plan.padNext.xinput != 0;
+    const bool movePadPair = padPair && (padBound(plan.padPrev) || padBound(plan.padNext));
+    const bool movePadPrev = !padPair && padBound(plan.padPrev), movePadNext = !padPair && padBound(plan.padNext);
+    const bool movePadReset = padBound(plan.padReset);
+    if (!movePadPair && !movePadPrev) { usedPad |= plan.padPrev.xinput; }
+    if (!movePadPair && !movePadNext) { usedPad |= plan.padNext.xinput; }
+    if (!movePadReset) { usedPad |= plan.padReset.xinput; }
+    static const char* const kPadPairs[][2] = {{"LB", "RB"}, {"LT", "RT"}, {"L3", "R3"}};
+    static const char* const kPadSingles[] = {"BACK", "L3", "R3", "LT", "RT"};
+    if (movePadPair)
+    {
+        plan.padPrev = padNone; plan.padNext = padNone; plan.moved |= 0x30u;
+        for (const auto& pr : kPadPairs)
+        {
+            const PadKey a = padOf(pr[0]), b = padOf(pr[1]);
+            if (padFree(a) && padFree(b)) { plan.padPrev = a; plan.padNext = b; usedPad |= a.xinput | b.xinput; break; }
+        }
+    }
+    auto movePad = [&](PadKey* slot, unsigned bit)
+    {
+        *slot = padNone; plan.moved |= bit;
+        for (const char* n : kPadSingles) { const PadKey k = padOf(n); if (padFree(k)) { *slot = k; usedPad |= k.xinput; break; } }
+    };
+    if (movePadPrev) { movePad(&plan.padPrev, 0x10u); }
+    if (movePadNext) { movePad(&plan.padNext, 0x20u); }
+    if (movePadReset) { movePad(&plan.padReset, 0x40u); }
+    return plan;
 }
 
 namespace
@@ -677,5 +763,11 @@ const SelectCell* FindSelectCellAt(int col, int row)
 {
     for (const SelectCell& c : kSelectCells) { if (col == c.col && row == c.row) { return &c; } }
     return nullptr;
+}
+
+const SelectCell* OpponentOf(const Trial& trial)
+{
+    const SelectCell* const named = trial.opponent.empty() ? nullptr : FindSelectCellByName(trial.opponent);
+    return named != nullptr ? named : FindSelectCellByName("nagamori");
 }
 }

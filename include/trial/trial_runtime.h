@@ -77,12 +77,16 @@ void SelectArrived();                  // キャラクター選択に着いた�
 void SelectFailed(const char* why);    // 進められなかった。理由を、表示に出す
 int TestOpponentCell();                // 試験用の台本（opp:）: 相手のマス（列 + 行 * 16）。-1 = 既定
 int OpponentCellForNumber(int number); // そのキャラ番号の自キャラに、お題のファイルが決めている相手のマス（列 + 行 * 16）。決めていなければ -1。安い（毎フレーム呼んでよい）
+// お題の相手に合わせて、キャラクター選択を、こちらでやり直している間の、選ぶ内容（0.1.27）。active でなければ、自キャラは、利用者が選ぶ
+struct AutoPick { bool active = false; int col = 0, row = 0; int color = -1; int opponentCell = -1; };   // color: -1 = そのまま決定。opponentCell = 列 + 行 * 16
+AutoPick GetAutoPick();                // 安い。毎フレーム呼んでよい
 bool TestPickPending();                // 試験用の台本（EFZ_TRIAL_TEST の pick）: キャラクター選択で、決定を押し続ける
 char TestSelectNext();                 // 試験用の台本（sel:）: キャラクター選択で、次に押すもの（無ければ 0）
 bool MenuOpen();              // 安い。毎フレーム呼んでよい
 void CloseMenu();             // 一覧を閉じる（Start / F9 での開閉用）
 bool ActiveInBattle();        // トライアルの表示が入で、対戦画面にいる（このとき、Start / F9 は、一覧の開閉になる）
 bool HudVisible();            // 安い。毎フレーム呼んでよい
+bool TrainingSuspended();     // コンボトライアルが、トレモ（efz_training_mode）を休ませている（この間、パッドの Start と Z は、トレモのものではない）
 bool BlocksGameInput();       // 画面が開いている間と、閉じてから 0.4 秒（閉じるときに押していた決定が、ゲームに届かないように）
 bool GetHud(Hud* out);
 // フォントに入れておく文字: お題（trials\*.json）と、コマンドリスト（commands\*.json）の中身を、そのまま返す。

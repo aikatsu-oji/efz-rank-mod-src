@@ -11,6 +11,8 @@
 #include "ranked/result_gate.h"
 #include "ranked/exit_safe_thread.h"
 #include "ranked/between_sync.h"
+#include "ranked/sync_check.h"
+#include "ranked/ranked_guard.h"
 #include "ranked/news.h"
 #include "ranked/udp_bridge.h"
 #include "netplay/core/tls_http_client.h"
@@ -902,6 +904,139 @@ void TestAutoRestart()
     CHECK(BuildRelaunchCommand(L"C:\\a\\efz.exe", L"efz.exe").find(L"efz.exe\"\"") != std::wstring::npos);   // 引数なし
 }
 
+void TestRankedGuard()
+{
+    using A = netplay::menu::NetplayMenuAction;
+    // actions that start a session (or lead to one) are blocked while a ranked match is on
+    for (A a : {A::OpenHost, A::OpenJoin, A::OpenPlayerRooms, A::OpenLobby, A::HostStart, A::JoinConnect, A::PlayerRoomsOpenJoin, A::PlayerRoomsOpenCreate,
+                A::PlayerRoomsJoin, A::PlayerRoomsCreate, A::LobbySlot0, A::LobbySlot3, A::LobbySlot5, A::LobbyPlaying0})
+    {
+        CHECK(BlocksDuringRanked(a));
+    }
+    // the rest (options, battle log, going back, editing a field, leaving) keeps working
+    for (A a : {A::OpenBattleLog, A::OpenOptions, A::LeaveNetplay, A::BackToMain, A::HostEditPort, A::JoinEditAddress, A::JoinEditPort, A::NicknameEdit,
+                A::PlayerRoomsRefresh, A::OptionRow0, A::BattleLogBrowseMine})
+    {
+        CHECK(!BlocksDuringRanked(a));
+    }
+    // the host's listener: only our port counts
+    CHECK(HostListenerIsOurs(true, true, true, 10800, 10800));
+    CHECK(!HostListenerIsOurs(true, true, true, 10801, 10800));   // the NETPLAY menu's host (10801)
+    CHECK(!HostListenerIsOurs(false, true, true, 10800, 10800));
+    CHECK(!HostListenerIsOurs(true, false, true, 10800, 10800));
+    CHECK(!HostListenerIsOurs(true, true, false, 10800, 10800));
+    // a failed start counts only when it happened after we asked for it
+    CHECK(StartFailedAfter(4, 5000, 5000));
+    CHECK(StartFailedAfter(4, 5100, 5000));
+    CHECK(!StartFailedAfter(4, 4000, 5000));    // the Failed of an earlier match
+    CHECK(!StartFailedAfter(1, 6000, 5000));    // connecting: fine
+    CHECK(!StartFailedAfter(5, 6000, 5000));    // the ended session of the last match: not a failure of this start
+    CHECK(StartFailedAfter(4, 10, 0xFFFFFF00u + 0x10));   // the tick counter wraps
+}
+
+void TestSyncCheck()
+{
+    using V = SyncCheck::Verdict;
+    // payload
+    int n = 0, a = 0, b = 0; char r = 0;
+    CHECK(ParseGamePayload(BuildGamePayload(2, 'g', 6, 17), &n, &r, &a, &b) && n == 2 && r == 'g' && a == 6 && b == 17);
+    CHECK(ParseGamePayload("G1:h:255,255", &n, &r, &a, &b) && a == 255 && b == 255);
+    for (const char* bad : {"", "G", "G1:h:1", "G0:h:1,2", "G1:x:1,2", "G1:h:1,2,3", "G1:h:256,1", "G1:h:1,", "H1", "C1:1", "G1:h:1,2 ", "G100:h:1,2", "G1h:1,2"}) { CHECK(!ParseGamePayload(bad, &n, &r, &a, &b)); }
+
+    // matching values: Match, never Mismatch
+    SyncCheck m;
+    m.OnPeer(1, 'g', 6, 4, 1000);
+    CHECK(m.Step(1100, 1, 'h', 6, 4, true) == V::Match && m.ConfirmedGame() == 1);
+    // same character on both sides is fine
+    SyncCheck same;
+    same.OnPeer(1, 'g', 6, 6, 1000);
+    CHECK(same.Step(1100, 1, 'h', 6, 6, true) == V::Match);
+
+    // nothing from the opponent (older version / launcher): waits forever, never aborts
+    SyncCheck silent;
+    for (uint32_t t = 1000; t < 60000; t += 500) { CHECK(silent.Step(t, 1, 'h', 6, 4, true) == V::Waiting); }
+    CHECK(!silent.Heard());
+
+    // mismatch: needs 3 evaluations and 5 s of the same values
+    SyncCheck bad;
+    uint32_t t = 1000;
+    bad.OnPeer(1, 'g', 6, 5, t);
+    CHECK(bad.Step(t, 1, 'h', 6, 4, true) == V::Waiting);
+    bool got = false;
+    for (int i = 0; i < 30 && !got; ++i)
+    {
+        t += 500;
+        bad.OnPeer(1, 'g', 6, 5, t);   // the opponent keeps reporting the same value
+        const V v = bad.Step(t, 1, 'h', 6, 4, true);
+        if (v == V::Mismatch) { got = true; CHECK(t - 1000 >= SyncCheck::kPersistMs); }
+    }
+    CHECK(got && bad.Mismatched());
+    CHECK(bad.Step(t + 100, 1, 'h', 6, 4, true) == V::Mismatch);   // it stays
+
+    // a value that changes before the time is up starts the count again (character select not finished on one side)
+    SyncCheck flip;
+    t = 1000;
+    flip.OnPeer(1, 'g', 6, 5, t);
+    for (int i = 0; i < 8; ++i)   // 4 s of mismatch
+    {
+        t += 500; flip.OnPeer(1, 'g', 6, 5, t);
+        CHECK(flip.Step(t, 1, 'h', 6, 4, true) != V::Mismatch);
+    }
+    t += 500; flip.OnPeer(1, 'g', 6, 4, t);   // the opponent's value now agrees
+    CHECK(flip.Step(t, 1, 'h', 6, 4, true) == V::Match);
+    t += 500; flip.OnPeer(1, 'g', 6, 5, t);   // disagrees again: the count starts over
+    CHECK(flip.Step(t, 1, 'h', 6, 4, true) == V::Waiting);
+    for (int i = 0; i < 8; ++i) { t += 500; flip.OnPeer(1, 'g', 6, 5, t); CHECK(flip.Step(t, 1, 'h', 6, 4, true) != V::Mismatch || i >= 7); }
+
+    // not on the battle screen, unknown values, stale or unknown reports: no decision
+    SyncCheck w;
+    w.OnPeer(1, 'g', 6, 5, 1000);
+    for (uint32_t k = 1000; k < 20000; k += 500) { CHECK(w.Step(k, 1, 'h', 6, 4, false) == V::Waiting); }
+    for (uint32_t k = 20000; k < 40000; k += 500) { CHECK(w.Step(k, 1, 'h', 255, 4, true) == V::Waiting); }
+    SyncCheck stale;
+    stale.OnPeer(1, 'g', 6, 5, 1000);
+    for (uint32_t k = 6000; k < 40000; k += 500) { CHECK(stale.Step(k, 1, 'h', 6, 4, true) == V::Waiting); }   // the report is older than kFreshMs
+    SyncCheck unk;
+    for (uint32_t k = 1000; k < 30000; k += 500) { unk.OnPeer(1, 'g', 255, 4, k); CHECK(unk.Step(k, 1, 'h', 6, 4, true) == V::Waiting); }
+
+    // a late packet of an earlier game never counts for the current one
+    SyncCheck late;
+    late.OnPeer(1, 'g', 6, 4, 1000);
+    CHECK(late.Step(1100, 1, 'h', 6, 4, true) == V::Match);
+    late.OnPeer(2, 'g', 9, 9, 5000);   // game 2 reported by the opponent (characters changed)
+    for (uint32_t k = 5000; k < 20000; k += 500) { late.OnPeer(1, 'g', 6, 4, k); late.OnPeer(2, 'g', 9, 9, k); CHECK(late.Step(k, 2, 'h', 9, 9, true) != V::Mismatch); }
+    // the opponent is still on game 1 while this side is on game 2: waits (no report for game 2 yet)
+    SyncCheck behind;
+    for (uint32_t k = 1000; k < 20000; k += 500) { behind.OnPeer(1, 'g', 6, 4, k); CHECK(behind.Step(k, 2, 'h', 9, 9, true) == V::Waiting); }
+
+    // both claim the same role: a mismatch even when the characters agree
+    SyncCheck role;
+    t = 1000;
+    bool roleBad = false;
+    for (int i = 0; i < 30 && !roleBad; ++i) { t += 500; role.OnPeer(1, 'h', 6, 4, t); roleBad = role.Step(t, 1, 'h', 6, 4, true) == V::Mismatch; }
+    CHECK(roleBad);
+
+    // the game number changes: the count restarts
+    SyncCheck g2;
+    t = 1000;
+    for (int i = 0; i < 8; ++i) { t += 500; g2.OnPeer(1, 'g', 6, 5, t); CHECK(g2.Step(t, 1, 'h', 6, 4, true) != V::Mismatch); }
+    t += 500; g2.OnPeer(2, 'g', 6, 4, t);
+    CHECK(g2.Step(t, 2, 'h', 6, 4, true) == V::Match);
+
+    // wire: a report is carried as a 'Y' control packet that an older version treats like "ready" (no crash, nothing else happens)
+    CHECK(BuildGamePayload(1, 'h', 6, 4) == "G1:h:6,4");
+
+    // the notice of a void match
+    Session s; s.SetAbortOnStart(false); s.OnConnecting(); s.OnConnected(); s.Search("free", 0); s.TakeOutbox();
+    s.OnMessage("{\"type\":\"match.found\",\"matchId\":\"mv\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+    s.Accept(); s.TakeOutbox();
+    s.OnMessage("{\"type\":\"match.start\",\"matchId\":\"mv\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
+    CHECK(s.MatchAbort("self", "sync_mismatch"));
+    const auto ob = s.TakeOutbox();
+    CHECK(ob.size() == 1 && ob[0].find("\"detail\":\"sync_mismatch\"") != std::string::npos && ob[0].find("\"self\"") != std::string::npos);
+    CHECK(s.View(0).notice == "MATCH VOID - THE SCREENS DIFFERED");
+}
+
 void TestBetween()
 {
     using namespace ranked;
@@ -1048,6 +1183,8 @@ int main()
     TestModUpdater();
     TestSessionStage4();
     TestUdpBridge();
+    TestRankedGuard();
+    TestSyncCheck();
     TestBetween();
     TestAutoRestart();
     TestNews();

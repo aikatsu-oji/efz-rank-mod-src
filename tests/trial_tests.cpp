@@ -387,12 +387,76 @@ void TestSelectCells()
         CHECK(list.size() == 1 && list[0].opponent == "nayuki");
         CHECK(ParseTrials("{\"character\":\"akane\",\"trials\":[{\"id\":\"a1\",\"steps\":[{\"move\":1}]}]}", &list, &err));
         CHECK(list.size() == 1 && list[0].opponent.empty());
+        CHECK(OpponentOf(list[0]) == FindSelectCellByName("nagamori"));
+        // お題ごとにも書ける（お題のほうが優先）。知らない名前は、既定の相手
+        CHECK(ParseTrials("{\"character\":\"misaki\",\"opponent\":\"nayuki\",\"trials\":[{\"id\":\"m1\",\"steps\":[{\"move\":1}]},"
+                          "{\"id\":\"m2\",\"opponent\":\"akane\",\"steps\":[{\"move\":1}]},{\"id\":\"m3\",\"opponent\":\"nobody\",\"steps\":[{\"move\":1}]}]}", &list, &err));
+        CHECK(list.size() == 3 && list[0].opponent == "nayuki" && list[1].opponent == "akane");
+        CHECK(OpponentOf(list[0]) == FindSelectCellByName("nayuki") && OpponentOf(list[1]) == FindSelectCellByName("akane") && OpponentOf(list[2]) == FindSelectCellByName("nagamori"));
     }
+}
+
+// 操作のキー・ボタンを、ゲームの割り当てと重ならないように、選び直す
+void TestPlanTrialKeys()
+{
+    // 試験用の、名前 → 走査コード
+    auto dikOf = [](const std::string& n) -> int
+    {
+        static const std::pair<const char*, int> t[] = {{"DIK_6", 0x07}, {"DIK_7", 0x08}, {"DIK_8", 0x09}, {"DIK_9", 0x0A}, {"DIK_MINUS", 0x0C}, {"DIK_COMMA", 0x33}, {"DIK_PERIOD", 0x34},
+            {"DIK_SLASH", 0x35}, {"DIK_N", 0x31}, {"DIK_M", 0x32}, {"DIK_U", 0x16}, {"DIK_V", 0x2F}, {"DIK_C", 0x2E}, {"DIK_P", 0x19}};
+        for (const auto& e : t) { if (n == e.first) { return e.second; } }
+        return 0;
+    };
+    const TrialKeyWish wish;
+    {   // 何も重ならない: そのまま
+        const uint8_t bound[16] = {0x15, 0x31, 0x22, 0x24, 0x10, 0x11, 0x12, 0x20};   // Y N G J Q W E D
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, bound, 16, 0x000F);
+        CHECK(p.moved == 0);
+        CHECK(p.keyPrev == "DIK_7" && p.keyNext == "DIK_8" && p.keyReset == "DIK_9" && p.keyDemo == "DIK_6");
+        CHECK(std::string(p.padPrev.name) == "LB" && std::string(p.padNext.name) == "RB" && std::string(p.padReset.name) == "BACK");
+    }
+    {   // 攻撃が 7 8 9: 前へ / 次へは , . へ、リセットは U へ（6 はお手本が使うので、取らない）
+        const uint8_t bound[16] = {0x15, 0x31, 0x22, 0x24, 0x08, 0x09, 0x0A, 0x20};
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, bound, 16, 0);
+        CHECK(p.keyPrev == "DIK_COMMA" && p.keyNext == "DIK_PERIOD" && p.keyReset == "DIK_U" && p.keyDemo == "DIK_6");
+        CHECK(p.moved == (1u | 2u | 4u));
+    }
+    {   // 次へ（8）だけ重なる: 対で移す。, も使われていれば、N M は N が使われているので、尽きて None
+        const uint8_t bound[16] = {0x15, 0x31, 0x22, 0x24, 0x09, 0x33, 0x12, 0x20};
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, bound, 16, 0);
+        CHECK(p.keyPrev == "None" && p.keyNext == "None" && p.keyReset == "DIK_9" && p.keyDemo == "DIK_6");
+    }
+    {   // お手本（6）が重なる: 9 はリセットが使うので、U へ
+        const uint8_t bound[16] = {0x15, 0x31, 0x22, 0x07};
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, bound, 16, 0);
+        CHECK(p.keyDemo == "DIK_U" && p.keyReset == "DIK_9" && p.moved == 8u);
+    }
+    {   // "None" と書いてある操作は、移さない。片方だけの 前へ / 次へ は、1つずつ移す
+        TrialKeyWish w; w.keyPrev = "None"; w.keyNext = "DIK_P"; w.keyReset = "None"; w.padReset = "None";
+        const uint8_t bound[16] = {0x19};
+        const TrialKeyPlan p = PlanTrialKeys(w, dikOf, bound, 16, 0);
+        CHECK(p.keyPrev == "None" && p.keyNext == "DIK_9" && p.keyReset == "None" && p.padReset.xinput == 0 && p.moved == 2u);
+    }
+    {   // パッド: R（6 番）に攻撃 → 前へ / 次へは LT / RT へ。BACK（7 番）も使われていれば、リセットは L3 へ
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, nullptr, 0, (1u << 5) | (1u << 6));
+        CHECK(std::string(p.padPrev.name) == "LT" && std::string(p.padNext.name) == "RT" && std::string(p.padReset.name) == "L3");
+        CHECK(p.padPrev.xinput == 0x10000 && p.padNext.code == 12 && p.moved == 0x70u);
+    }
+    {   // パッド: LB RB と LT RT（11・12 番）が使われている → L3 / R3。リセットは BACK のまま
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, nullptr, 0, (1u << 4) | (1u << 5) | (1u << 10) | (1u << 11));
+        CHECK(std::string(p.padPrev.name) == "L3" && std::string(p.padNext.name) == "R3" && std::string(p.padReset.name) == "BACK" && p.moved == 0x30u);
+    }
+    {   // パッド: 候補が全部使われている → None
+        const TrialKeyPlan p = PlanTrialKeys(wish, dikOf, nullptr, 0, 0xFFFF);
+        CHECK(p.padPrev.xinput == 0 && p.padNext.xinput == 0 && p.padReset.xinput == 0);
+    }
+    CHECK(FindPadKey("LT") != nullptr && FindPadKey("l2") == FindPadKey("LT") && FindPadKey("RT")->code == 12);
 }
 
 int main()
 {
     TestPadKeys();
+    TestPlanTrialKeys();
     TestSelectCells();
     TestComboStats();
     TestSuccess();

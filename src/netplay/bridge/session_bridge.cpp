@@ -11,6 +11,7 @@
 #include "netplay/hooks/menu_hooks.h"
 #include "logger.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -485,6 +486,29 @@ bool PublishOnlineBoundary()
     return true;
 }
 
+namespace
+{
+std::atomic<bool> g_rankedBusy{false};
+std::atomic<uint32_t> g_rankedBusyTick{0};
+thread_local int t_rankedStartScope = 0;
+}
+
+void SetRankedMatchBusy(bool busy)
+{
+    g_rankedBusy = busy;
+    const uint32_t t = GetTickCount();
+    g_rankedBusyTick = t == 0 ? 1 : t;
+}
+
+bool IsRankedMatchBusy()
+{
+    if (!g_rankedBusy.load()) { return false; }
+    return GetTickCount() - g_rankedBusyTick.load() < 3000u;
+}
+
+RankedStartScope::RankedStartScope() { ++t_rankedStartScope; }
+RankedStartScope::~RankedStartScope() { --t_rankedStartScope; }
+
 static bool StartSessionInternal(
     NetbridgeRole role,
     uint16_t port,
@@ -497,6 +521,13 @@ static bool StartSessionInternal(
     if (outHostFailure != nullptr)
     {
         *outHostFailure = HostStartFailure::None;
+    }
+
+    if (t_rankedStartScope == 0 && IsRankedMatchBusy())
+    {
+        // A ranked match is connecting or running: a session from the NETPLAY menu would collide with it. Say no, and leave the status alone.
+        mod::Log("SessionBridge: StartSession refused - a ranked match is in progress (role=%d port=%u)", static_cast<int>(role), static_cast<unsigned>(port));
+        return false;
     }
 
     TrainingHandoff trainingHandoff(role != NetbridgeRole::Host);

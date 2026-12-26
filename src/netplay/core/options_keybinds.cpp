@@ -341,6 +341,12 @@ int VirtualKeyForBindingValue(const std::string& value)
     return entry != nullptr ? entry->virtualKey : 0;
 }
 
+int DikForBindingValue(const std::string& value)
+{
+    const int vk = VirtualKeyForBindingValue(value);
+    return vk != 0 ? DikForVirtualKey(vk) : 0;
+}
+
 std::string NormalizeBindingValue(const std::string& value)
 {
     if (!IsBindableValue(value))

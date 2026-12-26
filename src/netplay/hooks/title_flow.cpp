@@ -18,6 +18,7 @@
 #include "netplay/core/player_rooms_menu.h"
 #include "netplay/core/ranked_match.h"
 #include "netplay/core/ranked_menu.h"
+#include "ranked/ranked_guard.h"
 #include "netplay/core/connection_check.h"
 #include "netplay/core/update_check.h"
 #include "netplay/hooks/debug_overlay.h"
@@ -5562,6 +5563,13 @@ void ExecuteNetplayAction(uint32_t screenContext, NetplayMenuAction action, int 
         selectedRow,
         RowIndexToString(selectedRow),
         MenuActionToString(action));
+
+    if (netplay::bridge::IsRankedMatchBusy() && ranked::BlocksDuringRanked(action))
+    {
+        // A ranked match is connecting or running: a session started from here would collide with it ("Session already active").
+        mod::Log("NetplayAction: ignored - a ranked match is in progress (action=%s)", MenuActionToString(action));
+        return;
+    }
 
     if (g_netplayMenuState.menuId == NetplayMenuId::Options
         && netplay::options::ExecuteAction(screenContext, action))

@@ -82,6 +82,8 @@ ReturnOwner g_continuationOwner = ReturnOwner::Diagnostic;
 ReturnTarget g_continuationTarget = ReturnTarget::Title;
 ScreenId g_startScreen = ScreenId::Unknown;
 ScreenId g_nativeStartScreen = ScreenId::Unknown;
+// 画面の更新が、別の画面を返した（いまのフレームで、画面が替わる）。この更新の直後の Tick は、1回だけ飛ばす（TickAfterNativeUpdate）
+bool g_skipTickAfterNativeResult = false;
 DWORD g_startTick = 0;
 DWORD g_stateStartTick = 0;
 DWORD g_nativeStartTick = 0;
@@ -1204,7 +1206,23 @@ char HandleNativeUpdateReturn(ScreenId updateScreen, char nativeResult)
     }
 
     SetState(ReturnState::Requested, "native_update_result");
+    g_skipTickAfterNativeResult = true;
     return nativeResult;
+}
+
+// 画面の更新のあとの Tick。更新が、別の画面を返したフレームでは、進めない: 画面の番号は、まだ前の画面のままなので、ここで進めると、
+// 前の画面へ、抜ける印（+45）を、もう一度書いてしまう。その印は、誰にも消されずに残り、次にその画面に入ったときに、すぐ抜けてしまう
+// （対戦からタイトルへ戻したあと、次の対戦が、始まった直後にキャラクター選択へ戻る。実機で確認: 2026-12-25。0.1.27 で修正）。
+// 続きは、次の画面の側の Tick が進める
+void TickAfterNativeUpdate()
+{
+    if (g_skipTickAfterNativeResult)
+    {
+        g_skipTickAfterNativeResult = false;
+        mod::Log("FRONTEND_RETURN_TICK_DEFERRED reason=screen_changing");
+        return;
+    }
+    TickFrontendReturn();
 }
 }
 
@@ -1578,7 +1596,7 @@ extern "C" char __cdecl FrontendReturnBattleUpdateImpl(uint32_t screenContext)
     }
 
     result = HandleNativeUpdateReturn(ScreenId::Battle, result);
-    TickFrontendReturn();
+    TickAfterNativeUpdate();
     return result;
 }
 
@@ -1590,7 +1608,7 @@ extern "C" char __cdecl FrontendReturnResultUpdateImpl(uint32_t screenContext)
         result = g_originalResultUpdate(screenContext);
     }
     result = HandleNativeUpdateReturn(ScreenId::Result, result);
-    TickFrontendReturn();
+    TickAfterNativeUpdate();
     return result;
 }
 
@@ -1603,7 +1621,7 @@ extern "C" char __cdecl FrontendReturnLoadingUpdateImpl(uint32_t screenContext)
         result = g_originalLoadingUpdate(screenContext);
     }
     result = HandleNativeUpdateReturn(ScreenId::Loading, result);
-    TickFrontendReturn();
+    TickAfterNativeUpdate();
     return result;
 }
 

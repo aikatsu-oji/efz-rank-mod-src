@@ -60,6 +60,18 @@ enum class HostStartFailure : uint8_t
     StartAlreadyInProgress,
 };
 
+// Ranked match guard: while a ranked match is connecting or running, only the ranked driver may start a session
+// (a session started from the NETPLAY menu would collide with it: "Session already active"). The flag expires by itself
+// (3 s without a refresh) so it can never stay on by mistake.
+void SetRankedMatchBusy(bool busy);
+bool IsRankedMatchBusy();
+class RankedStartScope   // the ranked driver wraps its own StartSession call with this
+{
+public:
+    RankedStartScope();
+    ~RankedStartScope();
+};
+
 struct HostListenerObservation
 {
     bool available = false;

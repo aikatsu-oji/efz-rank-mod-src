@@ -153,7 +153,7 @@ bool Session::MatchAbort(const std::string& reason, const std::string& detail)
     m_outbox.push_back("{\"type\":\"match.abort\",\"matchId\":" + Quote(m_start.matchId) + ",\"reason\":\"" + r + "\"" +
         (d.empty() ? std::string() : ",\"detail\":\"" + d + "\"") + "}");
     m_phase = SessionPhase::Connected;
-    m_notice = (r == "quit") ? "MATCH ENDED" : "MATCH ABORTED";
+    m_notice = (r == "quit") ? "MATCH ENDED" : (d == "sync_mismatch" ? "MATCH VOID - THE SCREENS DIFFERED" : "MATCH ABORTED");
     m_ended = true;
     m_endKind = (r == "quit") ? 3 : 0;   // quit = この側がやめた。それ以外（中断）は、結果による終わりではない
     if (r == "quit") { m_lastEndKind = 3; }

@@ -85,32 +85,63 @@ std::atomic<bool> g_menuOpen{false};
 std::atomic<ULONGLONG> g_menuClosedAt{0};
 std::atomic<int> g_testKey{0};        // 試験用の台本からの押下（1 上 / 2 下 / 3 左 / 4 右 / 5 決定 / 6 キャンセル）
 netplay::ranked_menu::MenuKeys g_menuPrev;
-// キーボードのキー（ini の [ComboTrial]。DIK_xxx か None）
+// 使いたいキー・ボタン（ini の [ComboTrial]。キーは DIK_xxx か None。パッドは LB RB LT RT X Y L3 R3 BACK か None。既定は 7 / 8 / 9 / 6 と LB / RB / BACK）
+TrialKeyWish g_keyWish;
+// いま使っているキー・ボタン: 使いたいものが、ゲームの入力（方向・攻撃）と重なるときは、空いている候補へ、自動で移したあとの値（RefreshKeyPlan）
 std::string g_keyResetName = "DIK_9", g_keyPrevName = "DIK_7", g_keyNextName = "DIK_8", g_keyDemoName = "DIK_6";
-// パッドのボタン（ini の [ComboTrial] PadPrev / PadNext / PadReset。LB RB X Y L3 R3 BACK か None。既定は LB / RB / BACK）
 PadKey g_padPrev = {"LB", 0x0100, 5, "L"}, g_padNext = {"RB", 0x0200, 6, "R"}, g_padReset = {"BACK", 0x0020, 7, "BACK"};
 // そのボタンが、ゲームの入力（方向・攻撃）に割り当ててあるか。割り当ててあれば、ここでは使わない
 // （アケコンの R に強攻撃を置いていると、コンボの途中で、次のお題に切り替わってしまう。ユーザーの報告 2026-12-25）
 bool PadTaken(const PadKey& k) { return k.xinput != 0 && k.code >= 1 && k.code <= 16 && (netplay::key_ini::BoundPadButtons() & (1u << (k.code - 1))) != 0; }
 // 前へ / 次へは、対で扱う: どちらかが、ゲームの入力に使われていれば、両方とも使わない（片方だけ動くと、戻れなくなる）
 bool PadSwitchOn() { return !PadTaken(g_padPrev) && !PadTaken(g_padNext) && (g_padPrev.xinput != 0 || g_padNext.xinput != 0); }
-bool PadResetOn() { return g_padReset.xinput != 0 && !PadTaken(g_padReset); }
+// トレモ（efz_training_mode）が入っていて、休ませていない（SuspendTrainingMod=0、または、休ませる入口の無い古いトレモ）対戦画面では、
+// パッドの Start は、トレモのメニュー。こちらの一覧は、Back で開く（ranked_menu）。そのとき、Back は、リセットには使わない
+bool TrainingOwnsStart();
+bool PadResetOn() { return g_padReset.xinput != 0 && !PadTaken(g_padReset) && !(g_padReset.xinput == 0x0020 && TrainingOwnsStart()); }
+// キーボードのキーも、同じ: ゲームの入力（方向・攻撃。KEY.ini の、選んでいる設定の 1P・2P）に割り当ててあれば、対戦中は使わない
+// （数字の 7〜9 に攻撃を置いていると、コンボの途中で、お題が切り替わったり、リセットされたりする）
+int KeySlot(const std::string& name) { return name == "None" ? -1 : netplay::key_ini::BoundKeyboardSlot(netplay::options::keybinds::DikForBindingValue(name)); }
+bool KeyTaken(const std::string& name) { return KeySlot(name) >= 0; }
+bool KeySwitchOn();
+bool KeyResetOn();
 void LoadKeysOnce()
 {
     static bool s_done = false;
     if (s_done) { return; }
     s_done = true;
-    g_keyResetName = netplay::panel_hotkey::LoadTrialKey(L"KeyReset", "DIK_9");
-    g_keyPrevName = netplay::panel_hotkey::LoadTrialKey(L"KeyPrev", "DIK_7");
-    g_keyNextName = netplay::panel_hotkey::LoadTrialKey(L"KeyNext", "DIK_8");
-    g_keyDemoName = netplay::panel_hotkey::LoadTrialKey(L"KeyDemo", "DIK_6");
-    mod::Log("combo_trial: keys reset=%s prev=%s next=%s demo=%s", g_keyResetName.c_str(), g_keyPrevName.c_str(), g_keyNextName.c_str(), g_keyDemoName.c_str());
-    auto pad = [](const wchar_t* key, const PadKey& fallback) { const PadKey* k = FindPadKey(netplay::panel_hotkey::LoadTrialText(key, fallback.name)); return k != nullptr ? *k : fallback; };
-    g_padPrev = pad(L"PadPrev", g_padPrev);
-    g_padNext = pad(L"PadNext", g_padNext);
-    g_padReset = pad(L"PadReset", g_padReset);
-    mod::Log("combo_trial: pad reset=%s prev=%s next=%s", g_padReset.name, g_padPrev.name, g_padNext.name);
+    g_keyWish.keyReset = netplay::panel_hotkey::LoadTrialKey(L"KeyReset", "DIK_9");
+    g_keyWish.keyPrev = netplay::panel_hotkey::LoadTrialKey(L"KeyPrev", "DIK_7");
+    g_keyWish.keyNext = netplay::panel_hotkey::LoadTrialKey(L"KeyNext", "DIK_8");
+    g_keyWish.keyDemo = netplay::panel_hotkey::LoadTrialKey(L"KeyDemo", "DIK_6");
+    auto pad = [](const wchar_t* key, const char* fallback) { const PadKey* k = FindPadKey(netplay::panel_hotkey::LoadTrialText(key, fallback)); return std::string(k != nullptr ? k->name : fallback); };
+    g_keyWish.padPrev = pad(L"PadPrev", "LB");
+    g_keyWish.padNext = pad(L"PadNext", "RB");
+    g_keyWish.padReset = pad(L"PadReset", "BACK");
+    mod::Log("combo_trial: keys wanted: reset=%s prev=%s next=%s demo=%s / pad reset=%s prev=%s next=%s", g_keyWish.keyReset.c_str(), g_keyWish.keyPrev.c_str(), g_keyWish.keyNext.c_str(),
+             g_keyWish.keyDemo.c_str(), g_keyWish.padReset.c_str(), g_keyWish.padPrev.c_str(), g_keyWish.padNext.c_str());
 }
+// その PC のコントローラー設定（ゲームの方向・攻撃）と重ならないように、キー・ボタンを選び直す。設定は、ゲームの途中でも変わるので、
+// 毎回、割り当て（1 秒おきに読み直される）を見て、変わっていたら、選び直す
+void RefreshKeyPlan()
+{
+    LoadKeysOnce();
+    static bool s_have = false;
+    static uint8_t s_bound[16] = {};
+    static uint32_t s_padMask = 0;
+    uint8_t bound[16] = {};
+    netplay::key_ini::BoundKeyboardKeys(bound);
+    const uint32_t padMask = netplay::key_ini::BoundPadButtons();
+    if (s_have && padMask == s_padMask && std::memcmp(bound, s_bound, sizeof(bound)) == 0) { return; }
+    s_have = true; s_padMask = padMask; std::memcpy(s_bound, bound, sizeof(bound));
+    const TrialKeyPlan plan = PlanTrialKeys(g_keyWish, [](const std::string& name) { return netplay::options::keybinds::DikForBindingValue(name); }, bound, 16, padMask);
+    g_keyPrevName = plan.keyPrev; g_keyNextName = plan.keyNext; g_keyResetName = plan.keyReset; g_keyDemoName = plan.keyDemo;
+    g_padPrev = plan.padPrev; g_padNext = plan.padNext; g_padReset = plan.padReset;
+    mod::Log("combo_trial: keys in use: reset=%s prev=%s next=%s demo=%s / pad reset=%s prev=%s next=%s (moved 0x%02X; pad buttons bound to the game 0x%04X)", g_keyResetName.c_str(), g_keyPrevName.c_str(),
+             g_keyNextName.c_str(), g_keyDemoName.c_str(), g_padReset.name, g_padPrev.name, g_padNext.name, plan.moved, static_cast<unsigned>(padMask));
+}
+bool KeySwitchOn() { RefreshKeyPlan(); return !KeyTaken(g_keyPrevName) && !KeyTaken(g_keyNextName) && (g_keyPrevName != "None" || g_keyNextName != "None"); }
+bool KeyResetOn() { RefreshKeyPlan(); return g_keyResetName != "None" && !KeyTaken(g_keyResetName); }
 std::string KeyLabel(const std::string& value) { return value == "None" ? std::string("-") : netplay::panel_hotkey::Display(value); }
 // 案内の文の %s に、キーの名前を入れる（3つまで）
 std::string FormatKeys(const std::string& fmt, const std::string& a, const std::string& b = std::string(), const std::string& c = std::string())
@@ -133,6 +164,19 @@ bool g_probeOn = false;
 std::string g_dbgStart;               // 試験用: 始める位置の上書き（g_mutex で守る）
 std::atomic<int> g_testOpponent{-1};     // 試験用: 相手のマス（列 + 行 * 16）。-1 = 既定（opp: の手順）
 std::string g_testSel;                // 試験用: キャラクター選択での押下の並び（g_mutex で守る）
+// --- お題の相手に合わせて、キャラクター選択をやり直す（0.1.27）---
+constexpr uintptr_t kAddrSelectObject = 0x00790114u;   // キャラクター選択の画面のオブジェクトへのポインタ（画面の表の 1 番目。trial_launch.cpp と同じ）
+constexpr int kOffSelectP1Char = 1340, kOffSelectP1Color = 1342;   // 1P のキャラ番号・カラー
+std::atomic<int> g_autoPick{-1};      // やり直している間の、選ぶ内容: 自キャラの列 | 行 << 4 | (カラー + 1) << 8 | (相手のマス + 1) << 16。-1 = していない
+std::string g_reselectKey;            // 戻ってきたら選ぶお題
+bool g_reselectDemo = false;          // 戻ってきたら、お手本を再生する
+ULONGLONG g_reselectAt = 0;
+std::string g_reselectNotice;         // 進めている間の知らせ
+std::string g_oppName;                // 対戦中の、相手のキャラの内部名
+// 対戦が始まってから、しばらくは、攻撃ボタンが効かない（方向は効く。実機で確認: 2026-12-25。長森で、約 4.2〜4.4 秒）。
+// その間にお手本を流すと、最初の技が出ないので、対戦に入ってから kBattleIntroMs たつまで、お手本は始めない
+ULONGLONG g_battleFoundAt = 0;        // 対戦画面に入ったのを見た時刻（0 = 見ていない = ずっと前から対戦画面）
+constexpr ULONGLONG kBattleIntroMs = 5000;
 std::atomic<bool> g_testPick{false};  // 試験用: キャラクター選択で、決定を押し続ける
 bool g_awaitBattle = false;           // 対戦画面に入ったら、お題の一覧を開く
 int g_bottomCol = 0;                  // 一覧のいちばん下の行で、最後にいた場所（0 = キャラクター選択へ、1 = マルチメニュー、2 = 終わる）
@@ -285,6 +329,9 @@ void StartPackUpdateCheck()
     std::thread([current] { PackUpdateWorker(current); }).detach();
 }
 
+std::vector<Trial> TrialsFor(const char* character);
+std::string ClearKey(const Trial& t);
+
 void LoadOnce()
 {
     if (g_loaded) { return; }
@@ -388,17 +435,21 @@ void LoadOnce()
     }
     for (const Trial& t : g_all)
     {
-        // 相手を決めているキャラ（お題のファイルの "opponent"）。キャラごとに、最初に見つけたもの
-        if (t.opponent.empty() || t.character.empty()) { continue; }
-        const SelectCell* const me = FindSelectCellByName(t.character);
-        const SelectCell* const opp = FindSelectCellByName(t.opponent);
-        if (me == nullptr || opp == nullptr || me->number < 0 || me->number >= 32)
+        if (!t.opponent.empty() && FindSelectCellByName(t.opponent) == nullptr)
         {
-            mod::Log("combo_trial: the opponent '%s' of '%s' is not a known character - ignored", t.opponent.c_str(), t.character.c_str());
-            continue;
+            mod::Log("combo_trial: the opponent '%s' of '%s' is not a known character - the default opponent is used", t.opponent.c_str(), ClearKey(t).c_str());
         }
-        if (g_opponentCell[me->number].load() != 0) { continue; }
-        g_opponentCell[me->number] = opp->col + opp->row * 16 + 1;
+    }
+    for (int number = 0; number < 32; ++number)
+    {
+        // キャラクター選択で、最初に決める相手: そのキャラの一覧の、先頭のお題の相手。書いていなければ、既定（長森）。
+        // ほかの相手のお題は、選んだときに、キャラクター選択をやり直す（BeginReselectLocked）
+        const SelectCell* const me = FindSelectCellByNumber(number);
+        if (me == nullptr) { continue; }
+        const std::vector<Trial> list = TrialsFor(me->name);
+        const SelectCell* const opp = list.empty() || list[0].opponent.empty() ? nullptr : FindSelectCellByName(list[0].opponent);
+        if (opp == nullptr) { continue; }
+        g_opponentCell[number] = opp->col + opp->row * 16 + 1;
         mod::Log("combo_trial: the opponent for '%s' is '%s' (col %d, row %d)", me->name, opp->name, opp->col, opp->row);
     }
     mod::Log("combo_trial: loaded %d trial(s) from %d file(s) and %d list(s) of the pack, %d bad; offsets move=0x%X hp=0x%X hitCount=%d", static_cast<int>(g_all.size()), files, packed, bad,
@@ -416,7 +467,7 @@ bool SafeRead(uintptr_t addr, void* dst, size_t n)
 
 struct Players
 {
-    bool ok = false; int move[2] = {-1, -1}; int hp[2] = {-1, -1}; int hitCount = -1; char name[24] = {}; uint32_t ptr[2] = {0, 0}; double x[2] = {0, 0}, y[2] = {0, 0};
+    bool ok = false; int move[2] = {-1, -1}; int hp[2] = {-1, -1}; int hitCount = -1; char name[24] = {}; char name2[24] = {}; uint32_t ptr[2] = {0, 0}; double x[2] = {0, 0}, y[2] = {0, 0};
     int sp[2] = {-1, -1}; double rf[2] = {-1.0, -1.0};   // ゲージ（読めなければ、負の値）
     int untech = -1;                                      // 2P の、受け身が取れない残り時間
 };
@@ -461,17 +512,20 @@ Players ReadPlayers()
         int32_t hc = 0;
         if (SafeRead(p[1] + static_cast<uint32_t>(g_off.hitCount), &hc, 4) && hc >= 0 && hc < 1000) { r.hitCount = hc; }
     }
-    char raw[24] = {};
-    if (g_off.name >= 0 && SafeRead(p[0] + static_cast<uint32_t>(g_off.name), raw, sizeof(raw) - 1))
+    for (int k = 0; k < 2; ++k)
     {
+        // キャラの内部名（1P = name、2P = name2）
+        char raw[24] = {};
+        char* const dst = k == 0 ? r.name : r.name2;
+        if (g_off.name < 0 || !SafeRead(p[k] + static_cast<uint32_t>(g_off.name), raw, sizeof(raw) - 1)) { continue; }
         size_t i = 0;
         for (; i + 1 < sizeof(r.name); ++i)
         {
             const unsigned char c = static_cast<unsigned char>(raw[i]);
             if (c < 0x20 || c > 0x7E) { break; }
-            r.name[i] = static_cast<char>(c);
+            dst[i] = static_cast<char>(c);
         }
-        r.name[i] = 0;
+        dst[i] = 0;
     }
     r.ok = true;
     return r;
@@ -565,6 +619,9 @@ void RebuildListLocked(const char* character)
 
 void OpenListLocked(const std::string& character);
 void CloseMenuLocked();
+bool BeginReselectLocked(const Trial& t, bool demo, const Players& p);
+void CancelReselectLocked(const char* why);
+std::string DisplayName(const std::string& key);
 uint8_t ScreenIndex();
 
 void SetStatusLocked(const std::string& text, int kind, unsigned frames)
@@ -761,6 +818,12 @@ void RequestResetLocked(bool demo)
     g_resetCalm = 0;
     g_autoResetAt = 0;
     g_blockForReset = true;
+    if (demo && g_battleFoundAt != 0 && GetTickCount64() < g_battleFoundAt + kBattleIntroMs)
+    {
+        // 対戦が始まったばかり: 攻撃ボタンが効くようになるまで、待ってから流す
+        g_resetDeadline = g_battleFoundAt + kBattleIntroMs + 4000;
+        SetStatusLocked(netplay::i18n::Tr("The demo starts in a moment..."), 3, 0);
+    }
 }
 
 void ApplyResetLocked(const Players& p, bool forced)
@@ -809,6 +872,7 @@ void ApplyResetLocked(const Players& p, bool forced)
         if (LoadDemo(t->id, &frames, &frames2) && netplay::key_ini::TapePlay(frames, frames2))
         {
             if (!frames2.empty() && !netplay::key_ini::TapeCanPlayP2()) { mod::Log("combo_trial: this demo moves the opponent too, but player 2 has no keyboard keys - the opponent will not move"); }
+            if (const uint32_t patched = netplay::key_ini::TapePatchedSlots()) { mod::Log("combo_trial: demo keys: slots without a keyboard key are bound to reserved keys while it plays (mask 0x%04X)", static_cast<unsigned>(patched)); }
             playing = true;
             g_demoPlaying = true;
             g_demoPrevBits = 0xFF;
@@ -819,7 +883,7 @@ void ApplyResetLocked(const Players& p, bool forced)
         }
         else
         {
-            SetStatusLocked(netplay::i18n::Tr(netplay::key_ini::TapeCanPlay() ? "No demo for this trial yet" : "The demo needs keyboard keys assigned to player 1"), 2, 200);
+            SetStatusLocked(netplay::i18n::Tr(netplay::key_ini::TapeCanPlay() ? "No demo for this trial yet" : "The demo cannot be played with these key bindings"), 2, 200);
             mod::Log("combo_trial: demo could not start (%s, keys assigned=%d)", t->id.c_str(), netplay::key_ini::TapeCanPlay() ? 1 : 0);
         }
     }
@@ -877,6 +941,8 @@ bool CallTrainingVoid(FARPROC fn)
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+bool TrainingOwnsStart() { return g_tmState.load() != 2 && GetModuleHandleW(L"efz_training_mode.dll") != nullptr; }
+
 void TrainingModTick(bool want)
 {
     const int state = g_tmState.load();
@@ -914,6 +980,8 @@ void TrainingModTick(bool want)
 }
 }
 
+bool TrainingSuspended() { return g_tmState.load() == 2; }
+
 // 描画のたびに呼ばれる。キーを見て、表示が入のときは、1P・2P の状態を読んで判定する。
 // （ゲームの入力の更新へのフックは、対戦画面では呼ばれないので、描画に合わせて読む。実機で確認: 2026-12-23）
 void RenderTick()
@@ -928,7 +996,7 @@ void RenderTick()
         TrainingModTick(s_allowed && g_off.suspendTraining && (g_visible.load() || g_menuOpen.load() || g_goSelect.load() || g_awaitBattle));
         if (!s_allowed)
         {
-            if (g_visible.load() || g_menuOpen.load() || g_awaitBattle || g_goSelect.load())   // 待ち印だけが残っているときも、消す（0.1.17）
+            if (g_visible.load() || g_menuOpen.load() || g_awaitBattle || g_goSelect.load() || g_autoPick.load() >= 0)   // 待ち印だけが残っているときも、消す（0.1.17）
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 g_visible = false;
@@ -936,6 +1004,8 @@ void RenderTick()
                 g_goSelect = false;
                 g_testPick = false;
                 g_awaitBattle = false;
+                g_autoPick = -1;
+                g_reselectKey.clear();
                 g_recorder.Stop();
                 StopDemoLocked();
                 g_resetPending = false;
@@ -959,14 +1029,25 @@ void RenderTick()
     // F9 はこの MOD のメニュー、F11 は DisplayManager の全画面、F12 は Revival の BGM。数字の 0〜5 は Revival の記録、1・2 はトレモ（efz_training_mode）。
     // 表示を消すキー（F6）と、対戦中のお手本のキー（F7）は、やめた（お手本は、一覧から。ユーザーの指定 2026-12-24）。
     // pressed: [0] = 前へ、[1] = 次へ、[2] = リセット、[3] = お手本（試験用の台本だけ）
-    LoadKeysOnce();
+    RefreshKeyPlan();
     bool pressed[4] = {false, false, false, false};
     const bool fg = ForegroundIsThisProcess();
     {
         const std::string* const keys[3] = {&g_keyPrevName, &g_keyNextName, &g_keyResetName};
+        const bool keySwitchOn = KeySwitchOn(), keyResetOn = KeyResetOn();
+        {
+            static int s_keyLogged = -1;
+            const int state = (keySwitchOn ? 1 : 0) | (keyResetOn ? 2 : 0);
+            if (state != s_keyLogged)
+            {
+                s_keyLogged = state;
+                mod::Log("combo_trial: keyboard keys in battle: prev/next %s, reset %s (bound to the game: prev %d next %d reset %d)", keySwitchOn ? "on" : "off", keyResetOn ? "on" : "off",
+                         KeySlot(g_keyPrevName), KeySlot(g_keyNextName), KeySlot(g_keyResetName));
+            }
+        }
         for (int i = 0; i < 3; ++i)
         {
-            const bool down = fg && *keys[i] != "None" && netplay::options::keybinds::IsBindingValueDown(*keys[i]);
+            const bool down = fg && (i == 2 ? keyResetOn : keySwitchOn) && *keys[i] != "None" && netplay::options::keybinds::IsBindingValueDown(*keys[i]);
             pressed[i] = down && !g_keyPrev[i];
             g_keyPrev[i] = down;
         }
@@ -1012,6 +1093,7 @@ void RenderTick()
         // 試験用の台本（reset / demo）
         const int key = g_testKey.load();
         if (key == 20 || key == 21) { g_testKey = 0; pressed[key == 20 ? 2 : 3] = true; }
+        else if ((key == 22 || key == 23) && !g_menuOpen.load()) { g_testKey = 0; pressed[key - 22] = true; }   // prev / next
     }
     if (!g_visible.load()) { return; }
     if (!pressed[0] && !pressed[1] && !pressed[2] && !pressed[3]) { FrameTick(); return; }
@@ -1026,7 +1108,9 @@ void RenderTick()
     {
         // 前へ / 次へ（端では、反対の端へ回る）
         const size_t n = g_list.size();
-        SelectLocked(pressed[1] ? (g_sel + 1) % n : (g_sel + n - 1) % n);
+        const size_t next = pressed[1] ? (g_sel + 1) % n : (g_sel + n - 1) % n;
+        if (BeginReselectLocked(g_list[next], false, ReadPlayers())) { return; }   // 相手が違うお題: キャラクター選択をやり直してから、始める
+        SelectLocked(next);
         RequestResetLocked(false);
     }
     if (pressed[2]) { RequestResetLocked(false); }
@@ -1062,12 +1146,34 @@ void FrameTick()
     {
         g_inBattle = p.ok;
         mod::Log("combo_trial: battle %s (P1 '%s')", p.ok ? "found" : "gone", p.ok ? p.name : "");
+        g_battleFoundAt = p.ok ? now : 0;
         if (p.ok)
         {
             RebuildListLocked(p.name);
             g_goSelect = false;
             g_testPick = false;
-            if (g_awaitBattle)
+            g_oppName = p.name2;
+            const int autoPick = g_autoPick.exchange(-1);
+            if (g_awaitBattle && autoPick >= 0 && !g_reselectKey.empty())
+            {
+                // 相手を替えて、戻ってきた: 一覧は開かずに、選んでいたお題を、そのまま始める
+                g_awaitBattle = false;
+                size_t found = g_list.size();
+                for (size_t i = 0; i < g_list.size(); ++i) { if (ClearKey(g_list[i]) == g_reselectKey) { found = i; break; } }
+                mod::Log("combo_trial: back on the battle screen after changing the opponent (P2 '%s', trial %s%s, %d ms)", p.name2, g_reselectKey.c_str(), found < g_list.size() ? "" : " - not found",
+                         static_cast<int>(now - g_reselectAt));
+                if (found < g_list.size())
+                {
+                    SelectLocked(found);
+                    g_visible = true;
+                    g_notice.clear();
+                    const SelectCell* const have = FindSelectCellByName(p.name2);
+                    if (have != nullptr && have != OpponentOf(g_list[found])) { SetStatusLocked(netplay::i18n::Tr("Could not change the opponent"), 2, 300); }
+                    else { RequestResetLocked(g_reselectDemo && HasDemoLocked(g_list[found])); }
+                }
+                g_reselectKey.clear();
+            }
+            else if (g_awaitBattle)
             {
                 // 「コンボトライアル」から来た: 対戦画面に入ったところで、そのキャラのお題の一覧を出す
                 g_awaitBattle = false;
@@ -1093,12 +1199,15 @@ void FrameTick()
         // 待っている間に、利用者がタイトルへ戻った（キャラクター選択でキャンセル）: 待ちをやめる
         if (g_awaitBattle && !g_goSelect.load())
         {
-            if (ScreenIndex() == 0) { if (++g_titleTicks > 20) { g_awaitBattle = false; g_testPick = false; mod::Log("combo_trial: back on the title, no longer waiting for a battle"); } }
+            if (ScreenIndex() == 0) { if (++g_titleTicks > 20) { g_awaitBattle = false; g_testPick = false; CancelReselectLocked("back on the title"); mod::Log("combo_trial: back on the title, no longer waiting for a battle"); } }
             else { g_titleTicks = 0; }
         }
+        // 相手を替えるための、キャラクター選択のやり直しが、長くかかっている: こちらで選ぶのをやめて、利用者に任せる
+        if (g_autoPick.load() >= 0 && now - g_reselectAt > 45000) { CancelReselectLocked("took too long"); }
         return;
     }
     if (g_listChar != p.name) { RebuildListLocked(p.name); }
+    if (g_oppName != p.name2) { g_oppName = p.name2; }
 
     if (g_off.debug && (p.move[0] != g_dbgMove[0] || p.move[1] != g_dbgMove[1] || p.hp[0] != g_dbgHp[0] || p.hp[1] != g_dbgHp[1]))
     {
@@ -1115,6 +1224,7 @@ void FrameTick()
         // 両方が、動ける状態（立ち・歩き・しゃがみ）で、地上にいるのが、少し続いたら、戻す。入力は止めてあるので、1P は、すぐ立ちに戻る
         const bool calm = p.move[0] <= neutralMax && p.move[1] <= neutralMax && p.y[0] == 0.0 && p.y[1] == 0.0;
         g_resetCalm = calm ? g_resetCalm + 1 : 0;
+        if (g_resetDemo && g_battleFoundAt != 0 && now < g_battleFoundAt + kBattleIntroMs) { return; }   // お手本: 対戦が始まったばかりの間は、待つ
         const bool late = now >= g_resetDeadline;
         if (g_resetCalm < 4 && !late) { return; }
         ApplyResetLocked(p, late && g_resetCalm < 4);
@@ -1257,10 +1367,65 @@ void GoToSelectLocked()
     mod::Log("combo_trial: waiting for a battle (screen %d, going to the character select=%d)", static_cast<int>(screen), g_goSelect.load() ? 1 : 0);
 }
 
+void CancelReselectLocked(const char* why)
+{
+    const bool was = g_autoPick.exchange(-1) >= 0;
+    if (was || !g_reselectKey.empty()) { mod::Log("combo_trial: no longer changing the opponent (%s)", why != nullptr ? why : ""); }
+    g_reselectKey.clear();
+}
+
+// お題の相手が、いまの相手と違うとき: キャラクター選択をやり直して、相手を替える（0.1.27）。始めたら true（お題は、戻ってきてから選ぶ）。
+// 自キャラとカラーは、こちらで、いまと同じものを選ぶ（launch の SteerOpponent）。相手が読めないとき・試験用の指定があるときは、替えない
+bool BeginReselectLocked(const Trial& t, bool demo, const Players& p)
+{
+    if (!p.ok || g_probeOn || g_testOpponent.load() >= 0) { return false; }
+    const SelectCell* const have = FindSelectCellByName(p.name2);
+    const SelectCell* const want = OpponentOf(t);
+    const SelectCell* const me = FindSelectCellByName(p.name);
+    if (have == nullptr || want == nullptr || me == nullptr || have == want) { return false; }
+    // いまのカラー: キャラクター選択の画面のオブジェクト（対戦中も残っている。実機で確認: 2026-12-25）から読む。
+    // そこに残っているキャラ番号が、いまの自キャラと違うとき・読めないときは、-1（カラーは、そのまま決定する）
+    int color = -1;
+    {
+        uint32_t obj = 0;
+        uint8_t number = 255, value = 255;
+        if (SafeRead(kAddrSelectObject, &obj, 4) && obj >= 0x10000u && SafeRead(obj + kOffSelectP1Char, &number, 1) && SafeRead(obj + kOffSelectP1Color, &value, 1)
+            && static_cast<int>(number) == me->number && value < 64) { color = value; }
+    }
+    g_reselectKey = ClearKey(t);
+    g_reselectDemo = demo;
+    g_reselectAt = GetTickCount64();
+    g_recorder.Stop();
+    StopDemoLocked();
+    g_resetPending = false;
+    g_blockForReset = false;
+    g_autoResetAt = 0;
+    if (g_menuOpen.load()) { CloseMenuLocked(); }
+    GoToSelectLocked();
+    g_autoPick = me->col | (me->row << 4) | ((color >= 0 && color < 255 ? color + 1 : 0) << 8) | ((want->col + want->row * 16 + 1) << 16);
+    g_reselectNotice = FormatKeys(netplay::i18n::Tr("Changing the opponent to %s..."), DisplayName(want->name));
+    SetStatusLocked(g_reselectNotice, 0, 600);
+    mod::Log("combo_trial: the trial %s needs the opponent '%s' (now '%s') - redoing the character select (own '%s' col %d row %d, colour %d, demo=%d)", g_reselectKey.c_str(), want->name, have->name,
+             me->name, me->col, me->row, color, demo ? 1 : 0);
+    return true;
+}
+
 // 操作（描画のたびに呼ばれる）。押した瞬間だけ、動かす。上下左右は、押し続けると、送り続ける
 void MenuTick()
 {
-    const netplay::ranked_menu::MenuKeys k = netplay::ranked_menu::ReadMenuKeys();
+    netplay::ranked_menu::MenuKeys k = netplay::ranked_menu::ReadMenuKeys();
+    {
+        // お手本のキー（既定 6）が、ゲームの方向・決定（A）にも割り当ててあるとき: 一覧では、お手本のキーとして扱う（方向・決定としては、効かせない）。
+        // 一覧の間、ゲームには入力が届かないので、お手本のキーは、そのまま使える
+        RefreshKeyPlan();
+        const int slot = KeySlot(g_keyDemoName);
+        auto mute = [&](int sl) { switch (sl % 8) { case 0: k.up = false; break; case 1: k.down = false; break; case 2: k.left = false; break; case 3: k.right = false; break; case 4: k.ok = false; break; default: break; } };
+        if (slot >= 0 && ForegroundIsThisProcess() && netplay::options::keybinds::IsBindingValueDown(g_keyDemoName)) { mute(slot); }
+        // パッドも同じ: 一覧のボタン（Y = お手本、L / R = 難易度）が、ゲームの方向・決定にも割り当ててあるときは、一覧のボタンとして扱う（ボタン番号 4 / 5 / 6）
+        if (k.y) { const int sl = netplay::key_ini::BoundPadSlot(4); if (sl >= 0) { mute(sl); } }
+        if (k.lb) { const int sl = netplay::key_ini::BoundPadSlot(5); if (sl >= 0) { mute(sl); } }
+        if (k.rb) { const int sl = netplay::key_ini::BoundPadSlot(6); if (sl >= 0) { mute(sl); } }
+    }
     const netplay::ranked_menu::MenuKeys p = g_menuPrev;
     g_menuPrev = k;
     bool eUp = k.up && !p.up, eDown = k.down && !p.down, eLeft = k.left && !p.left, eRight = k.right && !p.right;
@@ -1269,7 +1434,7 @@ void MenuTick()
     {
         // お手本: パッドの Y、またはキーボード（既定 6。ini の [ComboTrial] KeyDemo）
         static bool s_f7Prev = false;
-        LoadKeysOnce();
+        RefreshKeyPlan();
         const bool f7 = ForegroundIsThisProcess() && g_keyDemoName != "None" && netplay::options::keybinds::IsBindingValueDown(g_keyDemoName);
         if (f7 && !s_f7Prev) { eDemo = true; }
         s_f7Prev = f7;
@@ -1303,6 +1468,7 @@ void MenuTick()
         for (size_t i = 0; i < g_list.size(); ++i)
         {
             if (ClearKey(g_list[i]) != wantKey) { continue; }
+            if (BeginReselectLocked(g_list[i], true, ReadPlayers())) { mod::Log("combo_trial: demo chosen (%s) - changing the opponent first", wantKey.c_str()); return; }
             SelectLocked(i);
             g_visible = true;
             g_notice.clear();
@@ -1346,6 +1512,7 @@ void MenuTick()
     {
         // キャラクターを選び直す: タイトルへ戻って、PRACTICE のキャラクター選択へ
         g_recorder.Stop();
+        CancelReselectLocked("character select chosen in the list");
         CloseMenuLocked();
         GoToSelectLocked();
         return;
@@ -1369,7 +1536,13 @@ void MenuTick()
     const std::string key = ClearKey(g_browse[g_view[static_cast<size_t>(g_cursor)]]);
     g_visible = true;
     g_notice.clear();
-    for (size_t i = 0; i < g_list.size(); ++i) { if (ClearKey(g_list[i]) == key) { SelectLocked(i); break; } }
+    for (size_t i = 0; i < g_list.size(); ++i)
+    {
+        if (ClearKey(g_list[i]) != key) { continue; }
+        if (BeginReselectLocked(g_list[i], false, ReadPlayers())) { mod::Log("combo_trial: trial chosen (%s) - changing the opponent first", key.c_str()); return; }
+        SelectLocked(i);
+        break;
+    }
     mod::Log("combo_trial: trial chosen (%s)", key.c_str());
     CloseMenuLocked();
     RequestResetLocked(false);
@@ -1524,6 +1697,7 @@ void TestScriptTick()
     }
     if (step == "reset") { g_testKey = 20; return; }
     if (step == "demo") { g_testKey = 21; return; }
+    if (step == "prev" || step == "next") { g_testKey = step == "prev" ? 22 : 23; return; }   // 対戦中の、前へ / 次へ
     g_testKey = step == "up" ? 1 : step == "down" ? 2 : step == "left" ? 3 : step == "right" ? 4 : step == "ok" ? 5 : step == "no" ? 6 : step == "lb" ? 7 : step == "rb" ? 8 : 0;
 }
 }
@@ -1622,6 +1796,7 @@ void SelectFailed(const char* why)
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_goSelect.exchange(false)) { return; }
     mod::Log("combo_trial: could not go to the character select (%s)", why != nullptr ? why : "");
+    CancelReselectLocked("could not go to the character select");
     g_awaitBattle = false;
     g_testPick = false;
     g_notice = netplay::i18n::Tr(why != nullptr ? why : "");
@@ -1636,6 +1811,19 @@ int TestOpponentCell()
 int OpponentCellForNumber(int number)
 {
     return number >= 0 && number < 32 ? g_opponentCell[number].load() - 1 : -1;
+}
+
+AutoPick GetAutoPick()
+{
+    AutoPick r;
+    const int v = g_autoPick.load();
+    if (v < 0) { return r; }
+    r.active = true;
+    r.col = v & 0xF;
+    r.row = (v >> 4) & 0xF;
+    r.color = ((v >> 8) & 0xFF) - 1;
+    r.opponentCell = ((v >> 16) & 0xFFF) - 1;
+    return r;
 }
 
 bool TestPickPending()
@@ -1730,6 +1918,17 @@ bool GetHud(Hud* out)
             h.detailLevel = t.level;
             h.detailTitle = t.title;
             h.detailNote = t.note;
+            if (sameChar && !g_probeOn && g_testOpponent.load() < 0)
+            {
+                // いまの相手と違う相手のお題: 選ぶと、キャラクター選択をやり直すことを、先に知らせる
+                const SelectCell* const have = FindSelectCellByName(g_oppName);
+                const SelectCell* const want = OpponentOf(t);
+                if (have != nullptr && want != nullptr && have != want)
+                {
+                    if (!h.detailNote.empty()) { h.detailNote += "\n"; }
+                    h.detailNote += FormatKeys(netplay::i18n::Tr("Opponent: %s (OK redoes the character select to change the opponent)"), DisplayName(want->name));
+                }
+            }
             h.detailCleared = IsClearedLocked(t);
             h.detailSteps = RowsOf(t, -1);
             h.detailDemo = HasDemoLocked(t);
@@ -1742,6 +1941,7 @@ bool GetHud(Hud* out)
     {
         // 対戦画面の外では、ふだんは何も出さない（タイトルやキャラ選択に、帯が残らないように）。対戦画面へ進めている間と、進められなかったときだけ、1行
         h.notice = true;
+        if (g_autoPick.load() >= 0 && !g_reselectNotice.empty()) { h.title = g_reselectNotice; *out = h; return true; }   // 相手を替えるための、やり直しの間
         if (g_goSelect.load()) { h.title = netplay::i18n::Tr("Going to the character select..."); *out = h; return true; }
         if (g_awaitBattle && ScreenIndex() == 1) { h.title = netplay::i18n::Tr("Combo Trial: choose your character"); *out = h; return true; }
         if (!g_notice.empty() && GetTickCount64() < g_noticeUntil) { h.title = g_notice; *out = h; return true; }
@@ -1749,18 +1949,23 @@ bool GetHud(Hud* out)
     }
     {
         // キーの案内: パッドのボタンは、いま効くものだけを出す（ゲームの入力に割り当ててあって、使わないボタンは、出さない）
-        LoadKeysOnce();
-        std::string reset = KeyLabel(g_keyResetName);
-        if (PadResetOn()) { reset = std::string(g_padReset.label) + " / " + reset; }
+        RefreshKeyPlan();
+        // キーボードのキーも、同じ（ゲームの入力に割り当ててあるキーは、出さない。どちらも無い操作は、案内ごと出さない）
+        const bool keySwitchOn = KeySwitchOn(), keyResetOn = KeyResetOn();
+        std::string reset = keyResetOn ? KeyLabel(g_keyResetName) : std::string();
+        if (PadResetOn()) { reset = reset.empty() ? std::string(g_padReset.label) : std::string(g_padReset.label) + " / " + reset; }
         std::string sw;
         if (PadSwitchOn())
         {
             std::string padLabel = g_padPrev.label;
             if (g_padNext.xinput != 0) { if (!padLabel.empty()) { padLabel += " / "; } padLabel += g_padNext.label; }
-            sw = FormatKeys(netplay::i18n::Tr("%s (%s / %s): previous / next"), padLabel, KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName));
+            if (keySwitchOn) { sw = FormatKeys(netplay::i18n::Tr("%s (%s / %s): previous / next"), padLabel, KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName)); }
+            else { sw = FormatKeys(netplay::i18n::Tr("%s: previous / next"), padLabel); }
         }
-        else { sw = FormatKeys(netplay::i18n::Tr("%s / %s: previous / next"), KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName)); }
-        h.hint = std::string(netplay::i18n::Tr("Start / F9: trial list")) + "   " + FormatKeys(netplay::i18n::Tr("%s: reset"), reset) + "   " + sw;
+        else if (keySwitchOn) { sw = FormatKeys(netplay::i18n::Tr("%s / %s: previous / next"), KeyLabel(g_keyPrevName), KeyLabel(g_keyNextName)); }
+        h.hint = TrainingOwnsStart() ? netplay::i18n::Tr("Back / F9: trial list") : netplay::i18n::Tr("Start / F9: trial list");
+        if (!reset.empty()) { h.hint += "   " + FormatKeys(netplay::i18n::Tr("%s: reset"), reset); }
+        if (!sw.empty()) { h.hint += "   " + sw; }
     }
     if (g_off.comboInfo)
     {

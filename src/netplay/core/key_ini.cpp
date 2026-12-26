@@ -386,6 +386,55 @@ uint32_t BoundPadButtons()
     return mask;
 }
 
+namespace
+{
+// ゲームの入力に割り当ててあるもの（1 秒おきに読み直す）: キーボードの走査コードと、パッドのボタン番号（KEY.ini / [PadBindings]）
+std::atomic<uint8_t> g_boundDik[16], g_boundPadIni[16], g_boundPadLayer[16];
+std::atomic<ULONGLONG> g_boundAt{0};
+void RefreshBound()
+{
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG at = g_boundAt.load();
+    if (at != 0 && now - at < 1000) { return; }
+    g_boundAt = now;
+    KeyConfig cfg;
+    const bool ok = Load(&cfg);
+    for (int p = 0; p < 2; ++p)
+    {
+        for (int s = 0; s < kSlots; ++s)
+        {
+            const Binding b = ok ? cfg.Get(p, s) : Binding{};
+            g_boundDik[p * 8 + s] = b.device == 0 ? b.code : static_cast<uint8_t>(0);
+            g_boundPadIni[p * 8 + s] = b.device != 0 ? b.code : static_cast<uint8_t>(0);
+            g_boundPadLayer[p * 8 + s] = g_activePad[p][s].device != 0 ? g_activePad[p][s].code : static_cast<uint8_t>(0);
+        }
+    }
+}
+}
+
+int BoundKeyboardSlot(int dik)
+{
+    if (dik <= 0 || dik > 255) { return -1; }
+    RefreshBound();
+    for (int i = 0; i < 16; ++i) { if (g_boundDik[i].load() == static_cast<uint8_t>(dik)) { return i; } }
+    return -1;
+}
+
+void BoundKeyboardKeys(uint8_t* out16)
+{
+    if (out16 == nullptr) { return; }
+    RefreshBound();
+    for (int i = 0; i < 16; ++i) { out16[i] = g_boundDik[i].load(); }
+}
+
+int BoundPadSlot(int code)
+{
+    if (code < 1 || code > 16) { return -1; }
+    RefreshBound();
+    for (int i = 0; i < 16; ++i) { if (g_boundPadIni[i].load() == static_cast<uint8_t>(code) || g_boundPadLayer[i].load() == static_cast<uint8_t>(code)) { return i; } }
+    return -1;
+}
+
 void ApplyPadLayer(void* gameSystem)
 {
     if (gameSystem == nullptr || !g_activePadAny) { return; }
@@ -451,6 +500,97 @@ std::atomic<bool> g_tapePlaying{false};
 std::atomic<uint8_t> g_tapeRealBits{0};
 std::atomic<uint32_t> g_keyboardReads{0};
 
+// お手本の再生の間だけの、割り当ての差し替え。
+// ゲームは、1つの項目に、キーボードかパッドの、どちらか1つしか持てない（KEY.ini）。お手本は、キーボードのキーを押した形で再生するので、
+// パッドに置いた項目（攻撃だけパッド、など）や、空の項目があると、そのままでは再生できない。
+// そこで、再生の間だけ、ゲームの中の割り当ての表の、その項目を、予約のキー（F13〜）に書き替え、終わったら元に戻す（KEY.ini には、触らない）。
+// 表の場所は、入力マネージャー +0x1C0: 2 バイト × 16（下位 = コード、上位 = 機器。1P の 右 左 下 上 A B C D、続けて 2P。パッドのボタンは 0 から数える）。
+// 実機（Revival 1.02h）のメモリを、KEY.ini の中身と見比べて、見つけた（2026-12-26）。表が KEY.ini と食い違うときは、書き替えない。
+constexpr uintptr_t kOffLiveBindings = 0x1C0;
+uint8_t g_playDik[2][8] = {};                 // 再生で押すキー（割り当てのキー、または、予約のキー）
+Binding g_playPadOrig[8];                     // 書き替えた 1P の項目の、元のパッドの割り当て（再生を止めるボタンを読む用）
+uint16_t g_playSaved[16] = {};                // 書き替える前の、表の中身
+uint32_t g_playPatched = 0;                   // 書き替えた項目: bit (player * 8 + slot)
+int LiveIndex(int player, int slot) { return player * 8 + (slot < 4 ? 3 - slot : slot); }
+
+bool ReadLiveBindings(uint16_t* out)
+{
+    if (g_inputManager == 0) { return false; }
+    __try { std::memcpy(out, reinterpret_cast<const void*>(g_inputManager + kOffLiveBindings), 16 * sizeof(uint16_t)); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return true;
+}
+
+bool WriteLiveBinding(int index, uint16_t value)
+{
+    if (g_inputManager == 0 || index < 0 || index >= 16) { return false; }
+    __try { *reinterpret_cast<volatile uint16_t*>(g_inputManager + kOffLiveBindings + static_cast<uintptr_t>(index) * 2) = value; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return true;
+}
+
+// ゲームの中の表が、KEY.ini（選んでいる設定）と、16 個とも同じか。同じときだけ、場所と並びを信用して、書き替える
+bool LiveBindingsMatch(const KeyConfig& cfg, uint16_t* live)
+{
+    if (!ReadLiveBindings(live)) { return false; }
+    for (int p = 0; p < 2; ++p)
+    {
+        for (int s = 0; s < 8; ++s)
+        {
+            // キーボード（機器 0）は、コードまで同じこと。パッドは、機器の番号だけを見る（表の中のパッドのコードは、KEY.ini と数え方が違う: ボタン 1 が 0）
+            const Binding b = cfg.Get(p, s);
+            const uint16_t v = live[LiveIndex(p, s)];
+            if ((v >> 8) != b.device) { return false; }
+            if (b.device == 0 && (v & 0xFF) != b.code) { return false; }
+        }
+    }
+    return true;
+}
+
+// 再生で押すキーを決める。足りない項目は、表を書き替える。1P の方向と A B C がそろわなければ、false（g_tapeMutex の中から呼ぶ）
+bool BeginPlayKeysLocked(bool withP2)
+{
+    std::memcpy(g_playDik, g_synthDik, sizeof(g_playDik));
+    for (Binding& b : g_playPadOrig) { b = Binding(); }
+    g_playPatched = 0;
+    bool missing = false;
+    for (int p = 0; p < (withP2 ? 2 : 1); ++p) { for (int s = 0; s < 7; ++s) { if (g_playDik[p][s] == 0) { missing = true; } } }
+    if (missing)
+    {
+        KeyConfig cfg;
+        uint16_t live[16] = {};
+        if (Load(&cfg) && LiveBindingsMatch(cfg, live))
+        {
+            std::memcpy(g_playSaved, live, sizeof(g_playSaved));
+            for (int p = 0; p < (withP2 ? 2 : 1); ++p)
+            {
+                for (int s = 0; s < 8; ++s)
+                {
+                    if (g_playDik[p][s] != 0) { continue; }
+                    const uint8_t dik = ReservedDik(p, s);
+                    if (!WriteLiveBinding(LiveIndex(p, s), dik)) { continue; }
+                    g_playDik[p][s] = dik;
+                    g_playPatched |= 1u << (p * 8 + s);
+                    if (p == 0) { g_playPadOrig[s] = cfg.Get(p, s); }
+                }
+            }
+        }
+    }
+    for (int s = 0; s < 7; ++s) { if (g_playDik[0][s] == 0) { return false; } }
+    return true;
+}
+
+// 書き替えた項目を、元に戻す（g_tapeMutex の中から呼ぶ）
+void EndPlayKeysLocked()
+{
+    for (int i = 0; i < 16; ++i)
+    {
+        const int p = i / 8, s = i % 8;
+        if ((g_playPatched & (1u << i)) != 0) { WriteLiveBinding(LiveIndex(p, s), g_playSaved[LiveIndex(p, s)]); }
+    }
+    g_playPatched = 0;
+}
+
 // ゲームのキーボードの読み取りの最後に: 1P のメニュー用のキーを控え、止めているときは、全部を消し、決定の合成だけを残す
 void FinishKeyboardState(uint8_t* keys)
 {
@@ -471,18 +611,30 @@ void FinishKeyboardState(uint8_t* keys)
         {
             // 再生: この PC の入力は、全部消して、記録の1コマを、1P のキーとして置く
             std::memset(keys, 0, 256);
+            if ((g_playPatched & 0xF0u) != 0)
+            {
+                // パッドに置いてある攻撃ボタン（再生の間は、ゲームには届かない）: 押したら再生を止められるように、ここで読む（数回に1回）
+                static uint8_t s_padBits = 0;
+                if ((g_tapePos & 3u) == 0)
+                {
+                    for (int o = 0; o < 2; ++o) { g_polledPad[o] = ReadPad(o, g_polledPad[o]); g_polledX[o] = ReadXExtra(o, g_polledX[o]); }
+                    s_padBits = 0;
+                    for (int s = 4; s < 8; ++s) { if (PadHeldNow(g_playPadOrig[s])) { s_padBits = static_cast<uint8_t>(s_padBits | (1u << s)); } }
+                }
+                g_tapeRealBits = static_cast<uint8_t>(realBits | s_padBits);
+            }
             if (g_tapePos < g_tapePlay.size())
             {
                 const uint8_t b = g_tapePlay[g_tapePos++];
-                for (int s = 0; s < 8; ++s) { const uint8_t d = g_synthDik[0][s]; if (d != 0 && ((b >> s) & 1u) != 0) { keys[d] = 0x80; } }
+                for (int s = 0; s < 8; ++s) { const uint8_t d = g_playDik[0][s]; if (d != 0 && ((b >> s) & 1u) != 0) { keys[d] = 0x80; } }
                 if (g_tapePos - 1 < g_tapePlay2.size())
                 {
-                    // 相手（2P）の入力（位置を合わせるために歩く・跳ぶ、など）。2P にキーボードのキーが無いボタンは、押せない
+                    // 相手（2P）の入力（位置を合わせるために歩く・跳ぶ、など）。押せるキーが無いボタンは、押せない
                     const uint8_t b2 = g_tapePlay2[g_tapePos - 1];
-                    for (int s = 0; s < 8; ++s) { const uint8_t d = g_synthDik[1][s]; if (d != 0 && ((b2 >> s) & 1u) != 0) { keys[d] = 0x80; } }
+                    for (int s = 0; s < 8; ++s) { const uint8_t d = g_playDik[1][s]; if (d != 0 && ((b2 >> s) & 1u) != 0) { keys[d] = 0x80; } }
                 }
             }
-            if (g_tapePos >= g_tapePlay.size()) { g_tapePlaying = false; }
+            if (g_tapePos >= g_tapePlay.size()) { g_tapePlaying = false; EndPlayKeysLocked(); }
             return;
         }
         if (g_tapeRecording)
@@ -601,20 +753,28 @@ void TapeRecordStart() { std::lock_guard<std::mutex> lock(g_tapeMutex); g_tapeRe
 void TapeRecordStop() { std::lock_guard<std::mutex> lock(g_tapeMutex); g_tapeRecording = false; }
 std::vector<uint8_t> TapeRecorded() { std::lock_guard<std::mutex> lock(g_tapeMutex); return g_tapeRec; }
 bool TapeRecordOverflowed() { std::lock_guard<std::mutex> lock(g_tapeMutex); return g_tapeOverflow; }
-bool TapeCanPlay()
+namespace
 {
-    for (int s = 0; s < 7; ++s) { if (g_synthDik[0][s] == 0) { return false; } }
-    return g_gameKeyboardDevice != 0;
-}
-bool TapeCanPlayP2()
+// その人の項目（方向と A B C）を、お手本で押せるか: キーボードのキーがある。無い項目があっても、ゲームの中の表を、書き替えられる
+bool CanPlayPlayer(int player)
 {
-    for (int s = 0; s < 7; ++s) { if (g_synthDik[1][s] == 0) { return false; } }
-    return g_gameKeyboardDevice != 0;
+    if (g_gameKeyboardDevice == 0) { return false; }
+    bool all = true;
+    for (int s = 0; s < 7; ++s) { if (g_synthDik[player][s] == 0) { all = false; } }
+    if (all) { return true; }
+    KeyConfig cfg;
+    uint16_t live[16] = {};
+    return Load(&cfg) && LiveBindingsMatch(cfg, live);
 }
+}
+bool TapeCanPlay() { return CanPlayPlayer(0); }
+bool TapeCanPlayP2() { return CanPlayPlayer(1); }
 bool TapePlay(const std::vector<uint8_t>& frames, const std::vector<uint8_t>& framesP2)
 {
-    if (frames.empty() || !TapeCanPlay()) { return false; }
+    if (frames.empty() || g_gameKeyboardDevice == 0) { return false; }
     std::lock_guard<std::mutex> lock(g_tapeMutex);
+    if (g_tapePlaying.load()) { g_tapePlaying = false; EndPlayKeysLocked(); }
+    if (!BeginPlayKeysLocked(!framesP2.empty())) { EndPlayKeysLocked(); return false; }
     g_tapePlay = frames;
     g_tapePlay2 = framesP2;
     g_tapePos = 0;
@@ -622,7 +782,8 @@ bool TapePlay(const std::vector<uint8_t>& frames, const std::vector<uint8_t>& fr
     g_tapePlaying = true;
     return true;
 }
-void TapeStop() { std::lock_guard<std::mutex> lock(g_tapeMutex); g_tapePlaying = false; }
+void TapeStop() { std::lock_guard<std::mutex> lock(g_tapeMutex); g_tapePlaying = false; EndPlayKeysLocked(); }
+uint32_t TapePatchedSlots() { std::lock_guard<std::mutex> lock(g_tapeMutex); return g_playPatched; }
 bool TapePlaying() { return g_tapePlaying.load(); }
 uint8_t TapeRealBits() { return g_tapeRealBits.load(); }
 uint32_t KeyboardReads() { return g_keyboardReads.load(); }

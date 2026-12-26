@@ -43,6 +43,9 @@ std::string BuildControlPacket(char kind, const std::string& payload);
 // The payload of a choice packet: "C<round>:<choice>" (round 1..999, choice 0..2).
 std::string BuildChoicePayload(int round, int choice);
 bool ParseChoicePayload(const std::string& payload, int* round, int* choice);
+// Sync check: "G<gameNo>:<h|g>:<p1>,<p2>" (role h = host = P1, g = guest = P2; characters are engine ids 0..254, 255 = unknown).
+std::string BuildGamePayload(int gameNo, char role, int p1, int p2);
+bool ParseGamePayload(const std::string& payload, int* gameNo, char* role, int* p1, int* p2);
 bool ParseControlPacket(const uint8_t* data, size_t length, char* outKind, std::string* outPayload);
 
 class UdpBridge
@@ -73,6 +76,9 @@ public:
     void SendBuild(const std::string& tag);                // this side's build (first 12 hex of the DLL hash); for the logs only
     std::string PeerBuild();                               // the opponent's, empty until it arrives (older versions never send it)
     void SendChoice(int round, int choice);
+    void SendGame(int gameNo, char role, int p1, int p2);  // sync check: which game, this side's role, and the characters it sees (logs + the check; older versions ignore it)
+    // Newest report from the opponent for a game (false = none yet). seenTick = GetTickCount at arrival. Older versions and the launcher never send it.
+    bool PeerGame(int* gameNo, char* role, int* p1, int* p2, uint32_t* seenTick) const;
     void PeerChoice(int* round, int* choice) const;        // newest state from the opponent (round 0 = none yet)
     void SendKeepalive(const UdpAddr& server);             // keeps the NAT mapping alive while queued
 
@@ -94,7 +100,7 @@ private:
     uint16_t m_remotePort = 0;
     bool m_winsock = false;
 
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     std::deque<Control> m_controls;
     UdpAddr m_remoteAddr;        // the confirmed opponent (or the relay server)
@@ -102,6 +108,8 @@ private:
     bool m_learnLocal = false;
     std::atomic<bool> m_readySeen{false};
     std::string m_peerBuild;            // guarded by m_mutex
+    struct PeerGameInfo { int gameNo = 0; char role = 0; int p1 = 255, p2 = 255; uint32_t seen = 0; };
+    PeerGameInfo m_peerGame;            // newest sync-check report from the opponent; guarded by m_mutex
     std::atomic<int> m_peerHello{0};
     std::atomic<int> m_peerChoice{0};   // round * 4 + choice; only grows (late or repeated packets are ignored)
     std::atomic<bool> m_acceptPunch{false};   // true only while this side itself is punching (peer known): then answer PUNCH with ACK

@@ -474,6 +474,7 @@ void DriveMatchLocked()
     {
         const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
         g_matchBusy = g_haveDeferredBegin || ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted || ph == ranked::SessionPhase::Starting;
+        netplay::bridge::SetRankedMatchBusy(g_matchBusy.load() || netplay::ranked_match::Active());   // the NETPLAY menu may not start its own session meanwhile (refreshed every tick; expires by itself)
     }
     ranked::MatchStart ms;
     bool startNow = false;
@@ -950,6 +951,8 @@ PadState ReadPad()
         r.left |= (w & 0x0004) != 0 || lx < -kDead;
         r.right |= (w & 0x0008) != 0 || lx > kDead;
         r.raw |= w;                      // 全部のパッドの、ボタンのビットの和（コンボトライアルの、ボタンの割り当て用）
+        if (st.Gamepad.bLeftTrigger > 128) { r.raw |= 0x10000u; }    // LT / RT（トリガー）。wButtons に無いので、上のビットを当てる（trial::PadKey と同じ値）
+        if (st.Gamepad.bRightTrigger > 128) { r.raw |= 0x20000u; }
         r.back |= (w & 0x0020) != 0;     // Back / Select
         r.start |= (w & 0x0010) != 0;    // Start
         r.lb |= (w & 0x0100) != 0;
@@ -3327,7 +3330,8 @@ bool HandlePanelKeysLocked()
     {
         static bool prevStart = false, prevBackOpen = false;
         // トレモ（efz_training_mode）の Mod が入っている対戦画面では、パッドの Start は、そちらのメニューを開くボタン。こちらは、Back（Select）で開く
-        const bool trainingStart = ReadScreenIndex() == 3 && GetModuleHandleW(L"efz_training_mode.dll") != nullptr;
+        // コンボトライアルが、トレモを休ませている間は、Start は、トレモには届かない。こちらで使う（一覧の開閉。Back は、リセット）
+        const bool trainingStart = ReadScreenIndex() == 3 && GetModuleHandleW(L"efz_training_mode.dll") != nullptr && !trial::runtime::TrainingSuspended();
         // 閉じているときは開く。マルチメニューのタイル（g_multi == 1）を開いているときは、もう一度押すと閉じる（中の画面では、Start は、称号を外す操作に使うので、反応しない）
         if (!trainingStart && pad.start && !prevStart && (!g_panelOpen || g_multi == 1))   // 対戦画面でも開く（オンライン対戦中と、キャラ選択では、あとの条件で止める）
         { eStartMulti = true; }
@@ -3343,7 +3347,7 @@ bool HandlePanelKeysLocked()
     const bool up = key(VK_UP) || gi.up || pad.up, down = key(VK_DOWN) || gi.down || pad.down;
     const bool left = key(VK_LEFT) || gi.left || pad.left, right = key(VK_RIGHT) || gi.right || pad.right;
     // トレモ（efz_training_mode）の Mod が入っている対戦画面では、Z は、そちらのメニューを開くキー。こちらのメニューの決定に使うと、裏で、トレモのメニューも開いてしまうので、使わない（Enter・パッドの A・ゲームのキー設定の決定は使える）
-    const bool zIsTrainingMenu = g_panelOpen && ReadScreenIndex() == 3 && GetModuleHandleW(L"efz_training_mode.dll") != nullptr;
+    const bool zIsTrainingMenu = g_panelOpen && ReadScreenIndex() == 3 && GetModuleHandleW(L"efz_training_mode.dll") != nullptr && !trial::runtime::TrainingSuspended();
     const bool ok = key(VK_RETURN) || (key('Z') && !zIsTrainingMenu) || gi.ok || pad.a;
     const bool no = key('X') || pad.b;   // 取り消し: キーボードの X、パッドの B。ゲームのキー設定の「中」には従わない（割り当てによっては、パッドの X になってしまうため）
     const bool chatKey = fg && !alt && netplay::options::keybinds::IsBindingValueDown(g_chatHotkey);

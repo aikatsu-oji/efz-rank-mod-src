@@ -193,6 +193,39 @@ bool ParseChoicePayload(const std::string& payload, int* round, int* choice)
     return true;
 }
 
+std::string BuildGamePayload(int gameNo, char role, int p1, int p2)
+{
+    return "G" + std::to_string(gameNo) + ":" + std::string(1, role) + ":" + std::to_string(p1) + "," + std::to_string(p2);
+}
+
+bool ParseGamePayload(const std::string& payload, int* gameNo, char* role, int* p1, int* p2)
+{
+    // G<n>:<h|g>:<a>,<b>
+    if (payload.size() < 8 || payload.size() > 24 || payload[0] != 'G') { return false; }
+    size_t i = 1;
+    auto num = [&](int* out, size_t maxDigits) -> bool
+    {
+        size_t start = i;
+        int v = 0;
+        while (i < payload.size() && payload[i] >= '0' && payload[i] <= '9' && i - start < maxDigits) { v = v * 10 + (payload[i] - '0'); ++i; }
+        if (i == start) { return false; }
+        *out = v;
+        return true;
+    };
+    int n = 0, a = 0, b = 0;
+    if (!num(&n, 3) || i >= payload.size() || payload[i] != ':') { return false; }
+    ++i;
+    if (i + 1 >= payload.size() || (payload[i] != 'h' && payload[i] != 'g') || payload[i + 1] != ':') { return false; }
+    const char r = payload[i];
+    i += 2;
+    if (!num(&a, 3) || i >= payload.size() || payload[i] != ',') { return false; }
+    ++i;
+    if (!num(&b, 3) || i != payload.size()) { return false; }
+    if (n < 1 || n > 99 || a > 255 || b > 255) { return false; }
+    *gameNo = n; *role = r; *p1 = a; *p2 = b;
+    return true;
+}
+
 UdpBridge::UdpBridge() = default;
 
 UdpBridge::~UdpBridge()
@@ -361,6 +394,20 @@ void UdpBridge::WorkerMain()
                             const int level = payload == "H1" ? 2 : 1;
                             if (fromPeer && level > m_peerHello.load()) { m_peerHello = level; }
                             continue;
+                        }
+                        {
+                            int gn = 0, gp1 = 255, gp2 = 255;
+                            char gr = 0;
+                            if (ParseGamePayload(payload, &gn, &gr, &gp1, &gp2))   // sync check: the opponent's game number / role / characters (only from the confirmed opponent or the relay)
+                            {
+                                std::lock_guard<std::mutex> lock(m_mutex);
+                                if (src == m_remoteAddr && gn >= m_peerGame.gameNo)   // a late packet of an earlier game never replaces a newer one
+                                {
+                                    const uint32_t t = GetTickCount();
+                                    m_peerGame.gameNo = gn; m_peerGame.role = gr; m_peerGame.p1 = gp1; m_peerGame.p2 = gp2; m_peerGame.seen = t == 0 ? 1 : t;
+                                }
+                                continue;
+                            }
                         }
                         int round = 0, choice = 0;
                         if (ParseChoicePayload(payload, &round, &choice))   // 1本ごとの「続ける／やめる」。確定した相手（または中継）からだけ、受ける
@@ -626,6 +673,24 @@ void UdpBridge::SendChoice(int round, int choice)
         to = m_remoteAddr;
     }
     if (to.valid()) { SendTo(to, BuildControlPacket('Y', BuildChoicePayload(round, choice))); }
+}
+
+void UdpBridge::SendGame(int gameNo, char role, int p1, int p2)
+{
+    UdpAddr to;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        to = m_remoteAddr;
+    }
+    if (to.valid()) { SendTo(to, BuildControlPacket('Y', BuildGamePayload(gameNo, role, p1, p2))); }
+}
+
+bool UdpBridge::PeerGame(int* gameNo, char* role, int* p1, int* p2, uint32_t* seenTick) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_peerGame.gameNo < 1) { return false; }
+    *gameNo = m_peerGame.gameNo; *role = m_peerGame.role; *p1 = m_peerGame.p1; *p2 = m_peerGame.p2; *seenTick = m_peerGame.seen;
+    return true;
 }
 
 void UdpBridge::PeerChoice(int* round, int* choice) const

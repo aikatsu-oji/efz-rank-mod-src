@@ -30,11 +30,16 @@ constexpr int kInH = 12, kInV = 14, kInOk = 16;
 constexpr int kOffSelectP2Col = 1337, kOffSelectP2Row = 1339;
 // 1P 側のカーソルと、そのキャラ番号（実機で確認: 2026-12-24）
 constexpr int kOffSelectP1Col = 1336, kOffSelectP1Row = 1338, kOffSelectP1Char = 1340;
+// 1P のカラー（0 から。カラーを選ぶ段階で、右で +1、左で -1。実機で確認: 2026-12-25）。この画面のオブジェクトは、対戦中も残っていて、
+// 決めたキャラ番号（+1340）とカラーが、そのまま読める（runtime が、やり直しの前に読む）
+constexpr int kOffSelectP1Color = 1342;
 // 選ぶ段階（SteerOpponent の説明を参照）
 constexpr int kOffSelectStage = 1182;
 // コンボトライアルの相手: 既定は、長森（マス目の左上）。お手本は、決まった相手で作って確かめてある。
 // 相手が変わると、入らないコンボがある（長森の上級1は、茜には着地後の近中が届かない。実機で確認: 2026-12-24）ので、相手は選ばせない（ユーザーの決定）。
 // お題のファイルが相手を決めているキャラ（"opponent"。例: みさき = 寝ている名雪）は、その相手にする（runtime::OpponentCellForNumber）。
+// お題ごとの相手（0.1.27）: いまの相手と違うお題を選ぶと、runtime が、キャラクター選択のやり直しを頼む（runtime::GetAutoPick）。
+// その間は、自キャラとカラーも、こちらで、前と同じものを選ぶ（利用者の入力は、通さない）。
 constexpr uint8_t kOpponentCol = 0, kOpponentRow = 0;
 
 bool Read(uintptr_t addr, void* dst, size_t n)
@@ -77,6 +82,8 @@ void SteerOpponent(void* gameSystem)
         const int cell = runtime::OpponentCellForNumber(mine != nullptr ? mine->number : static_cast<int>(myNumber));
         if (cell >= 0) { wantCol = static_cast<uint8_t>(cell % 16); wantRow = static_cast<uint8_t>(cell / 16); }
     }
+    const runtime::AutoPick pick = runtime::GetAutoPick();
+    if (pick.active && pick.opponentCell >= 0) { wantCol = static_cast<uint8_t>(pick.opponentCell % 16); wantRow = static_cast<uint8_t>(pick.opponentCell / 16); }
     { const int cell = runtime::TestOpponentCell(); if (cell >= 0) { wantCol = static_cast<uint8_t>(cell % 16); wantRow = static_cast<uint8_t>(cell / 16); } }
     static int s_lastMine = -1, s_lastWant = -1;
     const int mineKey = myCol + myRow * 16 + myNumber * 256, wantKey = wantCol + wantRow * 16;
@@ -92,8 +99,26 @@ void SteerOpponent(void* gameSystem)
     const bool opponentTurn = stage == 6 || stage == 7 || stage == 4;
     Put(gameSystem, kInH + 1, 0); Put(gameSystem, kInV + 1, 0); Put(gameSystem, kInOk + 1, 0); Put(gameSystem, kInOk + 3, 0);   // 2P 側の入力は、通さない
     if (opponentTurn) { Put(gameSystem, kInH, 0); Put(gameSystem, kInV, 0); Put(gameSystem, kInOk, 0); }   // 相手を選ぶ段階: 利用者の方向・決定は、通さない
+    uint8_t myColor = 255;
+    Read(obj + kOffSelectP1Color, &myColor, 1);
+    static int s_colorPresses = 0;
+    if (pick.active) { ClearInput(gameSystem); }   // やり直しの間は、利用者のキーを通さない（別のキャラやカラーが選ばれないように）
+    if (stage == 0 || !pick.active) { s_colorPresses = 0; }
     if (++s_frames % 9 >= 2) { return; }   // 2フレーム押して、7フレーム離す
     if (stage == 7 || stage == 4) { Put(gameSystem, kInOk, 1); return; }   // 相手のカラーは、そのまま決定。そのあとの、開始の決定も、こちらで押す
+    if (pick.active && stage == 0)
+    {
+        // やり直し: 自キャラのカーソルを、前と同じマスへ動かして、決定
+        if (myCol != pick.col) { Put(gameSystem, kInH, myCol > pick.col ? 0xFF : 1); }
+        else if (myRow != pick.row) { Put(gameSystem, kInV, myRow > pick.row ? 0xFF : 1); }
+        else { Put(gameSystem, kInOk, 1); }
+    }
+    else if (pick.active && (stage == 1 || stage == 3))
+    {
+        // やり直し: カラーを、前と同じものにしてから、決定（分からないとき・合わせられないときは、そのまま決定）
+        if (pick.color >= 0 && myColor != pick.color && s_colorPresses < 40) { ++s_colorPresses; Put(gameSystem, kInH, myColor > pick.color ? 0xFF : 1); }
+        else { Put(gameSystem, kInOk, 1); }
+    }
     const int side = stage == 6 ? 0 : 1;
     if (col != wantCol) { Put(gameSystem, kInH + side, col > wantCol ? 0xFF : 1); }
     else if (row != wantRow) { Put(gameSystem, kInV + side, row > wantRow ? 0xFF : 1); }

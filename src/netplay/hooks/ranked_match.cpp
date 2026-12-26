@@ -5,6 +5,10 @@
 #include "netplay/bridge/session_bridge.h"
 #include "netplay/bridge/netplay_state_export.h"
 #include "ranked/between_sync.h"
+#include "ranked/sync_check.h"
+#include "ranked/ranked_guard.h"
+#include "netplay/bridge/async_hosting.h"
+#include "netplay/bridge/frontend_return.h"
 #include "ranked/exit_safe_thread.h"
 #include "ranked/result_gate.h"
 #include "netplay/core/key_ini.h"
@@ -15,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -46,6 +51,7 @@ struct Driver
     std::atomic<int> linkResult{0};   // 0 running, 1 ok, 2 failed
     std::atomic<bool> autoConfirm{false};
     uint32_t stateTick = 0;           // GetTickCount at state entry
+    uint32_t startCallTick = 0;       // when this match asked the game to start its session
     uint32_t lastReadyTick = 0;
     uint32_t lastStatsTick = 0;       // 診断ログ: 1秒に1回
     uint32_t readyStartTick = 0;
@@ -58,6 +64,13 @@ struct Driver
     int reportedGuest = 0;
     uint32_t peerLeftTick = 0;        // 相手が「やめる」を選んで、接続が切れた時刻
     ranked::BetweenSync between;      // 1本ごとの「続ける／やめる」
+    ranked::SyncCheck sync;           // 対戦画面で、両側の「何本目・役割・キャラ」を突き合わせる（同期ズレの検知）
+    uint32_t lastSyncTick = 0;        // 判定は、0.5 秒に 1 回
+    uint32_t lastGameSendTick = 0;    // 報告は、1 秒に 1 回
+    uint32_t lastPeerGameSeen = 0;
+    uint32_t battleSinceTick = 0;     // 対戦画面に入った時刻（相手が報告してこないことを、ログに残すため）
+    int loggedConfirmedGame = 0;
+    bool loggedSilentPeer = false;
     uint16_t bridgePortBound = 0;
     uint32_t lastHelloTick = 0;
     int askRound = 0;                 // リザルト画面が出しだい聞く本数（0 = 無い）
@@ -110,6 +123,7 @@ void ResetDriver()
     g.linkDetail.clear();
     g.autoConfirm = false;
     g.stateTick = 0;
+    g.startCallTick = 0;
     g.lastReadyTick = 0;
     g.lastStatsTick = 0;
     g.readyStartTick = 0;
@@ -120,6 +134,13 @@ void ResetDriver()
     g.reportedHost = 0;
     g.reportedGuest = 0;
     g.between.Reset();
+    g.sync.Reset();
+    g.lastSyncTick = 0;
+    g.lastGameSendTick = 0;
+    g.lastPeerGameSeen = 0;
+    g.battleSinceTick = 0;
+    g.loggedConfirmedGame = 0;
+    g.loggedSilentPeer = false;
     g.peerLeftTick = 0;
     g.bridgePortBound = 0;
     g.lastHelloTick = 0;
@@ -142,9 +163,42 @@ void JoinLinker()
     if (g.linker.joinable()) { g.linker.join(); }
 }
 
+uint8_t Peek45(uintptr_t ctx)
+{
+    if (ctx == 0) { return 255; }
+    __try { return *reinterpret_cast<const volatile uint8_t*>(ctx + 45); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 254; }
+}
+
+bool ProcessAlive(uint32_t pid)
+{
+    if (pid == 0) { return false; }
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (h == nullptr) { return false; }
+    const bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    return alive;
+}
+
+// One line about the state this PC is in (diagnosis: what is left over after a failed match, and what the next one starts from).
+// No names, addresses or tokens.
+void LogMatchState(const char* when)
+{
+    namespace fr = netplay::bridge::frontend_return;
+    const auto st = netplay::bridge::GetStatus();
+    const fr::FrontendContext ctx = fr::CaptureFrontendContext();
+    mod::Log("ranked_match: state[%s] role=%s driver=%d link=%d bridge=%d revival phase=%d role=%d helperAlive=%d sessionActive=%d screen=%u mode=%u exit45 select=%u battle=%u result=%u frontReturn=%s pending=%d",
+        when != nullptr ? when : "", g.params.role.empty() ? "-" : g.params.role.c_str(), static_cast<int>(g.state), g.linkResult.load(),
+        g.bridge != nullptr ? 1 : 0, st.phase, st.role, ProcessAlive(st.processId) ? 1 : 0, ctx.netplaySessionActive ? 1 : 0,
+        static_cast<unsigned>(ctx.rawScreen), static_cast<unsigned>(ctx.gameModeRaw),
+        static_cast<unsigned>(Peek45(ctx.charselectContext)), static_cast<unsigned>(Peek45(ctx.battleContext)), static_cast<unsigned>(Peek45(ctx.resultContext)),
+        fr::CurrentStateName(), fr::HasPendingReturn() ? 1 : 0);
+}
+
 void RaiseAbort(const char* reason, const char* log)
 {
     mod::Log("ranked_match: abort (%s) reason=%s", log, reason);
+    LogMatchState("abort");
     g.abortEvent = true;
     g.abortReason = reason;
     g.abortDetail = log;
@@ -290,6 +344,23 @@ void Begin(ranked::UdpBridge* bridge, const Params& params)
     netplay::bridge::state_export::ClearLastLockedCharIds("match begin");
     g.params = params;
     g.bridge = bridge;
+    netplay::bridge::SetRankedMatchBusy(true);   // from here on, the NETPLAY menu may not start a session of its own
+    LogMatchState("begin");
+    {
+        // A session left from the NETPLAY menu (a HOST opened before this match was found) would block ours ("Session already active"): cancel it first.
+        const auto st0 = netplay::bridge::GetStatus();
+        if (netplay::bridge::async_host::IsActive())
+        {
+            mod::Log("ranked_match: a hosting from the NETPLAY menu is still open - cancelling it before this match");
+            netplay::bridge::async_host::RequestCancel("ranked_match_begin_leftover");
+        }
+        else if (st0.phase == static_cast<int>(NetbridgePhase::Connecting) || st0.phase == static_cast<int>(NetbridgePhase::DelaySetup)
+            || st0.phase == static_cast<int>(NetbridgePhase::Connected) || st0.phase == static_cast<int>(NetbridgePhase::Failed))
+        {
+            mod::Log("ranked_match: a session from the NETPLAY menu is still there (phase=%d) - cancelling it before this match", st0.phase);
+            netplay::bridge::CancelSession("ranked_match_begin_leftover");
+        }
+    }
     mod::Log("ranked_match: begin role=%s peer=%s", params.role.c_str(), params.peerHost.empty() ? "none" : "given");
     SetState(State::Linking);
     g.linker = std::thread(LinkWorker);
@@ -458,9 +529,14 @@ void Tick()
         if (r == 0) { return; }
         JoinLinker();
         if (r == 2) { RaiseAbort("self", g.linkDetail.empty() ? "link_failed" : g.linkDetail.c_str()); return; }
-        const bool started = host
-            ? netplay::bridge::StartSession(NetbridgeRole::Host, kRevivalPort, "", g.params.nickname.c_str())
-            : netplay::bridge::StartSession(NetbridgeRole::Join, kBridgePort, ranked::kGuestBridgeHost, g.params.nickname.c_str());
+        g.startCallTick = now == 0 ? 1 : now;
+        bool started = false;
+        {
+            netplay::bridge::RankedStartScope ownStart;   // this is the ranked driver's own start (the guard refuses all others while a match is on)
+            started = host
+                ? netplay::bridge::StartSession(NetbridgeRole::Host, kRevivalPort, "", g.params.nickname.c_str())
+                : netplay::bridge::StartSession(NetbridgeRole::Join, kBridgePort, ranked::kGuestBridgeHost, g.params.nickname.c_str());
+        }
         if (!started)
         {
             const auto st = netplay::bridge::GetStatus();
@@ -475,8 +551,23 @@ void Tick()
     case State::HostWaitListener:
     {
         netplay::bridge::HostListenerObservation obs = {};
-        const bool listening = netplay::bridge::GetHostListenerObservation(&obs)
-            && obs.available && obs.processMatches && obs.portMatches;
+        const bool seen = netplay::bridge::GetHostListenerObservation(&obs);
+        const bool listening = seen && ranked::HostListenerIsOurs(obs.available, obs.processMatches, obs.portMatches, obs.port, kRevivalPort);
+        {
+            // Our start failed after we asked for it (e.g. "Session already active"): do not wait for a listener that will never come.
+            const auto stw = netplay::bridge::GetStatus();
+            if (ranked::StartFailedAfter(stw.phase, stw.phaseTick, g.startCallTick))
+            {
+                mod::Log("ranked_match: the game could not start our session (%s)", stw.errorMsg);
+                RaiseAbort("self", "start_session_failed");
+                return;
+            }
+        }
+        if (seen && obs.available && !listening && now - g.lastStatsTick >= 3000u)
+        {
+            g.lastStatsTick = now;
+            mod::Log("ranked_match: a listener on port %u is not ours (expected %u) - ignoring it", static_cast<unsigned>(obs.port), static_cast<unsigned>(kRevivalPort));
+        }
         if (listening)
         {
             mod::Log("ranked_match: host game is listening");
@@ -585,6 +676,53 @@ void Tick()
         }
         if (g.bridge != nullptr)
         {
+            // Sync check: on the battle screen, both sides tell each other which game this is, their role and the characters they see.
+            // Only a mismatch that stays the same for several seconds (and only when both values are known and fresh) ends the match.
+            {
+                namespace fr = netplay::bridge::frontend_return;
+                const bool onBattle = fr::CaptureFrontendContext().screen == fr::ScreenId::Battle;
+                if (!onBattle) { g.battleSinceTick = 0; }
+                else if (g.battleSinceTick == 0) { g.battleSinceTick = now == 0 ? 1 : now; }
+                const int gameNo = std::min(g.reportedHost + g.reportedGuest + 1, 99);
+                const char myRole = host ? 'h' : 'g';
+                uint8_t lc1 = 0xFF, lc2 = 0xFF;
+                netplay::bridge::state_export::GetLastLockedCharIds(&lc1, &lc2);
+                if (onBattle && now - g.lastGameSendTick >= 1000u)
+                {
+                    g.lastGameSendTick = now;
+                    g.bridge->SendGame(gameNo, myRole, lc1, lc2);
+                }
+                int pg = 0, pp1 = 255, pp2 = 255;
+                char pr = 0;
+                uint32_t pseen = 0;
+                if (g.bridge->PeerGame(&pg, &pr, &pp1, &pp2, &pseen) && pseen != g.lastPeerGameSeen)
+                {
+                    g.lastPeerGameSeen = pseen;
+                    g.sync.OnPeer(pg, pr, pp1, pp2, pseen);
+                }
+                if (now - g.lastSyncTick >= 500u)
+                {
+                    g.lastSyncTick = now;
+                    const auto v = g.sync.Step(now, gameNo, myRole, lc1, lc2, onBattle);
+                    if (v == ranked::SyncCheck::Verdict::Match && g.sync.ConfirmedGame() != g.loggedConfirmedGame)
+                    {
+                        g.loggedConfirmedGame = g.sync.ConfirmedGame();
+                        mod::Log("ranked_match: sync-check game %d agrees (p1=%u p2=%u)", gameNo, static_cast<unsigned>(lc1), static_cast<unsigned>(lc2));
+                    }
+                    else if (v == ranked::SyncCheck::Verdict::Mismatch)
+                    {
+                        mod::Log("ranked_match: sync-check MISMATCH game %d: mine role=%c p1=%u p2=%u, opponent's report game %d role=%c p1=%d p2=%d - ending this match as void",
+                            gameNo, myRole, static_cast<unsigned>(lc1), static_cast<unsigned>(lc2), pg, pr == 0 ? '?' : pr, pp1, pp2);
+                        RaiseAbort("self", "sync_mismatch");
+                        return;
+                    }
+                    if (!g.loggedSilentPeer && onBattle && g.battleSinceTick != 0 && !g.sync.Heard() && now - g.battleSinceTick > 20000u)
+                    {
+                        g.loggedSilentPeer = true;
+                        mod::Log("ranked_match: sync-check: the opponent has not reported (an older version or the launcher) - not checking");
+                    }
+                }
+            }
             if (now - g.lastHelloTick >= 1000u)
             {
                 g.lastHelloTick = now;
@@ -722,6 +860,7 @@ void End(const char* why, bool cancelSession)
 {
     if (g.state == State::Idle) { return; }
     mod::Log("ranked_match: end (%s)", why != nullptr ? why : "");
+    LogMatchState(why != nullptr ? why : "end");
     netplay::bridge::state_export::LogCharSelectLeftover(why != nullptr ? why : "end");
     if (g.bridge != nullptr && g.state != State::Linking)
     {

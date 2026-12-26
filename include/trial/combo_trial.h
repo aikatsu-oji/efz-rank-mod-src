@@ -7,6 +7,8 @@
 //  - 「当たった」= 受ける側の体力が減った（コンボ数が分かるときは、コンボ数が増えた）。
 //  - 当たった瞬間の、攻める側の技の番号が、お題の、いまの段と合っていれば、その段は成功。全部の段を、1つのコンボの中で決めれば、成功。
 //  - コンボが切れた（受ける側が動けるようになった・一定時間当たらない）ら、最初からやり直し。
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +33,7 @@ struct Trial
     int level = 1;            // 難易度: 1 = 初級、2 = 中級、3 = 上級（一覧のタブと、札の色に使う）
     std::string note;         // 一覧の右側に出す説明（1〜3行）。空でもよい
     std::string start;        // 始める位置: ""（= "center"。画面の中央で、近い距離）/ "corner"（相手が画面端）/ "far"（離れた位置）
-    std::string opponent;     // 相手のキャラの内部名（例: "nayuki"）。空 = 既定の相手（長森）。相手は、キャラクター選択で決まるので、キャラごとに1つ
+    std::string opponent;     // 相手のキャラの内部名（例: "nayuki"）。空 = 既定の相手（長森）。お題ごとに変えられる（0.1.27 から。いまの相手と違うお題を選ぶと、キャラクター選択を、こちらでやり直す）
 };
 
 // 1フレーム分の、ゲームの状態
@@ -144,7 +146,7 @@ private:
 //     "steps": [ { "label": "5A", "move": 200 }, { "label": "236B", "moves": [260, 261], "hits": 2 } ] } ] }
 // "character" は、ファイル全体にも、お題ごとにも書ける（お題ごとのほうが優先）。
 // "level" は、"beginner" / "intermediate" / "advanced"、または 1〜3。無ければ 1（初級）。
-// "opponent" は、相手のキャラの内部名（ファイル全体に書く。例: "nayuki"）。無ければ、既定の相手（長森）。
+// "opponent" は、相手のキャラの内部名（例: "nayuki"）。ファイル全体にも、お題ごとにも書ける（お題のほうが優先）。無ければ、既定の相手（長森）。
 // そのキャラのお手本を、どの相手で作って確かめたか、に合わせる（相手が変わると、入らないコンボがある）。
 bool ParseTrials(const std::string& jsonText, std::vector<Trial>* out, std::string* error);
 // 1つのお題を、上の形のファイルとして書き出す（記録したコンボの保存用）
@@ -191,12 +193,30 @@ std::vector<InputToken> TokenizeInput(const std::string& input);
 // 対戦中の操作（前へ・次へ・リセット）に使える、パッドのボタン。ini の [ComboTrial] PadPrev / PadNext / PadReset に、名前で書く。
 // xinput = XInput のボタンのビット、code = ゲームのキー設定でのボタン番号（1〜16。winmm と同じ並び）、label = 画面に出す名前。
 // "None" は、使わない（xinput = 0）。決定・キャンセル（A / B）と、一覧を開く START は、選べない。
+// LT / RT（トリガー）は、XInput の wButtons に無いので、0x10000 / 0x20000 を当てる（番号は、パッドの層と同じ 11 / 12）。
 struct PadKey { const char* name; unsigned xinput; int code; const char* label; };
 const PadKey* FindPadKey(const std::string& name);   // 大文字・小文字は区別しない。知らない名前は nullptr
+
+// 操作に使うキー・ボタンを、その PC のコントローラー設定（ゲームの方向・攻撃）と重ならないように、自動で選ぶ。
+// wish = 使いたいキー（ini の値。無ければ既定）。重なっていなければ、そのまま。重なっていれば、空いている候補へ移す（候補が尽きたら "None"）。
+//  - キーボード: 前へ / 次へは、対で移す（7・8 → , . → N・M）。リセット・お手本は、1つずつ（9 → 6 → U → V → C → - のうち、空いているもの）。
+//  - パッド: 前へ / 次へは、対で移す（LB・RB → LT・RT → L3・R3）。リセットは、BACK → L3 → R3 → LT → RT。
+// "None"（使わない）と書いてある操作は、移さない。
+// dikOf = キーの名前（DIK_xxx）から、走査コードへ（分からなければ 0）。boundDik = ゲームに割り当ててあるキーの走査コード（0 は無視）。
+// boundPadMask = ゲームに割り当ててあるパッドのボタン: bit (番号 - 1)。
+struct TrialKeyWish { std::string keyPrev = "DIK_7", keyNext = "DIK_8", keyReset = "DIK_9", keyDemo = "DIK_6"; std::string padPrev = "LB", padNext = "RB", padReset = "BACK"; };
+struct TrialKeyPlan
+{
+    std::string keyPrev, keyNext, keyReset, keyDemo;
+    PadKey padPrev{}, padNext{}, padReset{};
+    unsigned moved = 0;   // 移した操作: bit0 = キーの前へ、1 = 次へ、2 = リセット、3 = お手本、4 = パッドの前へ、5 = 次へ、6 = リセット
+};
+TrialKeyPlan PlanTrialKeys(const TrialKeyWish& wish, const std::function<int(const std::string&)>& dikOf, const uint8_t* boundDik, int boundCount, uint32_t boundPadMask);
 
 // キャラクター選択のマス目（3列 × 8行。実機で確認: 2026-12-24）。name は、お題のファイルで使う内部名、number は、ゲームの中のキャラ番号
 struct SelectCell { const char* name; int number; int col; int row; };
 const SelectCell* FindSelectCellByName(const std::string& name);   // 大文字・小文字は区別しない。知らない名前は nullptr
 const SelectCell* FindSelectCellByNumber(int number);
 const SelectCell* FindSelectCellAt(int col, int row);               // ランダムのマス（1, 7）と、範囲の外は nullptr
+const SelectCell* OpponentOf(const Trial& trial);                   // そのお題の相手。書いていない・知らない名前は、既定の相手（長森）
 }
