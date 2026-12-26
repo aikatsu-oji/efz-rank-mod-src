@@ -920,6 +920,13 @@ void TestRankedGuard()
     {
         CHECK(BlocksDuringRanked(a));
     }
+    // screens the game cannot be led back from while a match is found: settings (6) and replay select (8) only
+    CHECK(LeaveScreenStuck(6) && LeaveScreenStuck(8));
+    for (int sc : {0, 1, 2, 3, 4, 5, 7, 255}) { CHECK(!LeaveScreenStuck(sc)); }
+    // host listener on the wrong port: the detail carries the port (<= 40 chars, [a-z0-9_]); give up after 5 s, not before
+    CHECK(HostPortMismatchDetail(10801) == "host_listener_port_mismatch_10801");
+    CHECK(HostPortMismatchDetail(65535).size() <= 40);
+    CHECK(!PortMismatchGivesUp(0) && !PortMismatchGivesUp(4999) && PortMismatchGivesUp(5000) && PortMismatchGivesUp(30000));
     // the rest (options, battle log, going back, editing a field, leaving) keeps working
     for (A a : {A::OpenBattleLog, A::OpenOptions, A::LeaveNetplay, A::BackToMain, A::HostEditPort, A::JoinEditAddress, A::JoinEditPort, A::NicknameEdit,
                 A::PlayerRoomsRefresh, A::OptionRow0, A::BattleLogBrowseMine})

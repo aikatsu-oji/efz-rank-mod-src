@@ -5,6 +5,7 @@
 //  2. ランクの host は、自分のポート（10800）の待ち受けだけを、自分のものとして認める。
 //  3. セッションの開始が、いまの開始のあとで失敗したときは、待たずに中断する。
 #include <cstdint>
+#include <string>
 
 #include "netplay/core/menu_model.h"
 
@@ -42,6 +43,26 @@ inline bool BlocksDuringRanked(netplay::menu::NetplayMenuAction a)
 inline bool HostListenerIsOurs(bool available, bool processMatches, bool portMatches, uint16_t observedPort, uint16_t ourPort)
 {
     return available && processMatches && portMatches && observedPort == ourPort;
+}
+
+// 対戦が成立したとき、ゲームが、設定（6）・リプレイ選択（8）の画面にいるか。この2つは、「戻る」を頼んでも、NETPLAY メニューへ入る続きが回らず、
+// 20 秒待っても着けない（実機で再現: 2026-12-27）。待たずに、すぐ中断して、相手を待たせない。
+inline bool LeaveScreenStuck(int rawScreen)
+{
+    return rawScreen == 6 || rawScreen == 8;
+}
+
+// host の待ち受けが、ヘルパー（今回のプロセス）のものなのに、10800 以外のポートで開いたとき:
+//  - サーバーへ送る理由に、見えたポートを入れる（host_listener_port_mismatch_10801。40字以内、小文字・数字・_ だけ）
+//  - それが 5 秒続いたら、30 秒待たずに中断する（待っても、10800 には変わらない。相手を待たせない）
+constexpr uint32_t kPortMismatchGiveUpMs = 5000u;
+inline std::string HostPortMismatchDetail(uint16_t observedPort)
+{
+    return "host_listener_port_mismatch_" + std::to_string(static_cast<unsigned>(observedPort));
+}
+inline bool PortMismatchGivesUp(uint32_t sinceMs)
+{
+    return sinceMs >= kPortMismatchGiveUpMs;
 }
 
 // セッションの開始の失敗: Failed になっていて、その印（phaseTick）が、開始を呼んだあとのものであること（前の試合の Failed を、拾わない）

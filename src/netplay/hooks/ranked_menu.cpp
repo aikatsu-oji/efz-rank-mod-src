@@ -29,6 +29,7 @@
 #include "ranked/exit_safe_thread.h"
 #include "ranked/rank_api.h"
 #include "ranked/rank_config.h"
+#include "ranked/ranked_guard.h"
 #include "ranked/ranked_session.h"
 #include "ranked/titles.h"
 #include "ranked/udp_bridge.h"
@@ -535,6 +536,13 @@ void DriveMatchLocked()
                 g_matchBegun = true;
                 netplay::ranked_match::Begin(g_bridge, p);
             }
+            else if (ranked::LeaveScreenStuck(static_cast<int>(ctx.rawScreen)))
+            {
+                // 設定・リプレイ選択の画面: 戻りを頼んでも、メニューへ入る続きが回らず、着けない。待たせずに、すぐ中断する（相手は、数秒で次の探索に戻れる）。
+                // 戻りも頼まない（頼むと、続きが残って、利用者がその画面を出たとき、勝手にメニューが開く）。
+                mod::Log("ranked_menu: the game is on screen %u (settings / replay select) - it cannot be led back, giving up this match at once", static_cast<unsigned>(ctx.rawScreen));
+                g_session.MatchAbort("self", "leave_screen_" + std::to_string(static_cast<unsigned>(ctx.rawScreen)));
+            }
             else
             {
                 fr::ReturnRequest req;
@@ -585,6 +593,16 @@ void DriveMatchLocked()
             LogGameSystemDiff("before handshake (after leaving the game screen)");
             g_matchBegun = true;
             netplay::ranked_match::Begin(g_bridge, g_deferredParams);
+        }
+        else if (!arrived && g_bridge != nullptr && GetTickCount() - g_deferredSinceMs >= 3000u
+                 && fr2::HasNetplayMenuContinuationPending() && fr2::CaptureFrontendContext().screen != fr2::ScreenId::Title)
+        {
+            // 戻りは「タイトルに着いた」と扱われたのに、3 秒たっても、タイトルにも NETPLAY メニューにも着かない（続きが回らない画面）。20 秒待たずに中断する。
+            g_haveDeferredBegin = false;
+            const fr2::FrontendContext now = fr2::CaptureFrontendContext();
+            mod::Log("ranked_menu: the return to the menu is stuck on screen %u (started on %u) - giving up this match at once; return state=%s",
+                     static_cast<unsigned>(now.rawScreen), g_deferredStartRaw, fr2::CurrentStateName());
+            g_session.MatchAbort("self", "leave_screen_stuck_" + std::to_string(static_cast<unsigned>(now.rawScreen)));
         }
         else if (GetTickCount() - g_deferredSinceMs > 20000 || g_bridge == nullptr)
         {

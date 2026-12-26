@@ -55,6 +55,7 @@ struct Driver
     uint32_t startCallTick = 0;       // when this match asked the game to start its session
     uint32_t lastReadyTick = 0;
     uint32_t lastStatsTick = 0;       // 診断ログ: 1秒に1回
+    uint32_t portMismatchTick = 0;    // host: 待ち受けが、ヘルパーのものなのに、10800 以外で開いているのが見え始めた時刻（0: 見えていない）
     uint32_t readyStartTick = 0;
     bool connectedEvent = false;
     bool abortEvent = false;
@@ -127,6 +128,7 @@ void ResetDriver()
     g.startCallTick = 0;
     g.lastReadyTick = 0;
     g.lastStatsTick = 0;
+    g.portMismatchTick = 0;
     g.readyStartTick = 0;
     g.connectedEvent = false;
     g.abortEvent = false;
@@ -248,22 +250,22 @@ void CountGameProcesses(int* efz, int* revival)
 }
 
 // 待ち受けが、30秒たっても始まらなかった: 状態をログに残して、サーバーへ送る理由（小文字・数字・_ だけ、40文字まで）を返す。
-const char* DescribeHostListenerTimeout(const netplay::bridge::HostListenerObservation& obs, uint32_t waitedMs)
+std::string DescribeHostListenerTimeout(const netplay::bridge::HostListenerObservation& obs, uint32_t waitedMs)
 {
     const auto st = netplay::bridge::GetStatus();
     const bool starting = netplay::bridge::IsSessionStartInProgress();
     const long udpOwner = UdpPortOwnerPid(kRevivalPort);
     int efz = 0, revival = 0;
     CountGameProcesses(&efz, &revival);
-    const char* detail = "host_listener_no_line";
+    std::string detail = "host_listener_no_line";
     if (ranked::StartFailedAfter(st.phase, st.phaseTick, g.startCallTick)) { detail = "host_start_failed"; }   // a Failed of THIS start (one left over from an earlier attempt does not count)
     else if (starting) { detail = "host_listener_starting"; }
     else if (obs.available && !obs.processMatches) { detail = "host_listener_pid_mismatch"; }
-    else if (obs.available && !obs.portMatches) { detail = "host_listener_port_mismatch"; }
+    else if (obs.available && !obs.portMatches) { detail = ranked::HostPortMismatchDetail(obs.port); }   // with the port that was seen
     mod::Log("ranked_match: host listener did not start (%s): waited=%lu ms phase=%s err='%s' consoleErr='%s' startInProgress=%d statusPid=%u "
              "| observed available=%d serial=%u pid=%u expectedPidKnown=%d pidMatches=%d port=%u portMatches=%d "
              "| udp port %u owner pid=%ld (this process %lu) | efz.exe=%d EfzRevival.exe=%d",
-             detail, static_cast<unsigned long>(waitedMs), netplay::bridge::PhaseToString(static_cast<NetbridgePhase>(st.phase)), st.errorMsg, st.consoleErrorText,
+             detail.c_str(), static_cast<unsigned long>(waitedMs), netplay::bridge::PhaseToString(static_cast<NetbridgePhase>(st.phase)), st.errorMsg, st.consoleErrorText,
              starting ? 1 : 0, static_cast<unsigned>(st.processId),
              obs.available ? 1 : 0, static_cast<unsigned>(obs.serial), static_cast<unsigned>(obs.processId), obs.expectedProcessKnown ? 1 : 0, obs.processMatches ? 1 : 0,
              static_cast<unsigned>(obs.port), obs.portMatches ? 1 : 0,
@@ -645,6 +647,19 @@ void Tick()
             g.lastStatsTick = now;
             mod::Log("ranked_match: a listener on port %u is not ours (expected %u) - ignoring it", static_cast<unsigned>(obs.port), static_cast<unsigned>(kRevivalPort));
         }
+        // The game's own helper (this start's process) is listening, but not on our port: waiting longer does not change that. Give up after 5 s.
+        if (seen && obs.available && !listening)
+        {
+            if (g.portMismatchTick == 0) { g.portMismatchTick = now == 0 ? 1 : now; }
+            else if (ranked::PortMismatchGivesUp(now - g.portMismatchTick))
+            {
+                mod::Log("ranked_match: the game listens on port %u, not on %u, for %lu ms - giving up this match at once", static_cast<unsigned>(obs.port),
+                         static_cast<unsigned>(kRevivalPort), static_cast<unsigned long>(now - g.portMismatchTick));
+                RaiseAbort("self", DescribeHostListenerTimeout(obs, now - g.stateTick).c_str());
+                return;
+            }
+        }
+        else { g.portMismatchTick = 0; }
         if (listening)
         {
             mod::Log("ranked_match: host game is listening");
@@ -654,7 +669,7 @@ void Tick()
         }
         else if (now - g.stateTick > static_cast<uint32_t>(kHostReadyWaitMs))
         {
-            RaiseAbort("self", DescribeHostListenerTimeout(obs, now - g.stateTick));
+            RaiseAbort("self", DescribeHostListenerTimeout(obs, now - g.stateTick).c_str());
         }
         return;
     }
