@@ -322,6 +322,17 @@ std::string UdpBridge::DescribeStats()
         headIn = m_headIn;
         headOut = m_headOut;
     }
+    // link diagnosis: milliseconds from the start of the link (-1: never)
+    const uint64_t ls = m_linkStartMs.load();
+    auto since = [&](uint64_t t) -> long long { return (t == 0 || ls == 0 || t < ls) ? -1LL : static_cast<long long>(t - ls); };
+    char linkDiag[320];
+    std::snprintf(linkDiag, sizeof(linkDiag),
+        " | link rx P=%llu A=%llu K=%llu Y=%llu other=%llu queueDrop=%llu queueMax=%u | link tx P=%llu R=%llu | link relayStart=%lldms firstK=%lldms lastK=%lldms",
+        static_cast<unsigned long long>(m_rxP.load()), static_cast<unsigned long long>(m_rxA.load()), static_cast<unsigned long long>(m_rxK.load()),
+        static_cast<unsigned long long>(m_rxY.load()), static_cast<unsigned long long>(m_rxOther.load()),
+        static_cast<unsigned long long>(m_ctlQueueDrop.load()), static_cast<unsigned>(m_ctlQueueMax.load()),
+        static_cast<unsigned long long>(m_txP.load()), static_cast<unsigned long long>(m_txR.load()),
+        since(m_relayStartMs.load()), since(m_firstKMs.load()), since(m_lastKMs.load()));
     char line[760];
     std::snprintf(line, sizeof(line),
         "in(opp->game) pk=%llu B=%llu size=%u..%u lastAgo=%lldms dropSrc=%llu dropNoGame=%llu sendFail=%llu err=%d head=[%s] | "
@@ -338,7 +349,7 @@ std::string UdpBridge::DescribeStats()
         static_cast<unsigned long long>(m_ctlIn.load()), static_cast<unsigned long long>(m_ctlFail.load()),
         static_cast<unsigned long long>(m_txOk.load()), static_cast<unsigned long long>(m_txFail.load()),
         static_cast<unsigned long long>(m_txSkipped.load()), m_txLastErr.load());
-    return line;
+    return std::string(line) + linkDiag;
 }
 
 void UdpBridge::WorkerMain()
@@ -370,6 +381,14 @@ void UdpBridge::WorkerMain()
                 if (ParseControlPacket(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got), &kind, &payload))
                 {
                     ++m_ctlIn;
+                    switch (kind)
+                    {
+                    case 'P': ++m_rxP; break;
+                    case 'A': ++m_rxA; break;
+                    case 'K': { ++m_rxK; const uint64_t t = NowMs(); uint64_t z = 0; m_firstKMs.compare_exchange_strong(z, t); m_lastKMs = t; break; }
+                    case 'Y': ++m_rxY; break;
+                    default: ++m_rxOther; break;
+                    }
                     if (kind == 'P' && m_acceptPunch)        // パンチが届いた: 受け取ったと、すぐ返す（自分もパンチ中のときだけ。中継に回っている側が返すと、相手だけ「直結できた」と思い、食い違う）。相手が「両方向が通じた」と分かる）
                     {
                         SendTo(src, BuildControlPacket('A', std::string()));
@@ -428,6 +447,8 @@ void UdpBridge::WorkerMain()
                     {
                         std::lock_guard<std::mutex> lock(m_mutex);
                         if (m_controls.size() < kMaxControlQueue) { m_controls.push_back({kind, payload, src}); }
+                        else { ++m_ctlQueueDrop; }
+                        if (m_controls.size() > m_ctlQueueMax.load()) { m_ctlQueueMax = static_cast<uint32_t>(m_controls.size()); }
                         m_cv.notify_all();
                     }
                     continue;
@@ -552,6 +573,7 @@ bool UdpBridge::Discover(const UdpAddr& serverIn, int timeoutMs, UdpAddr* out)
 RouteKind UdpBridge::ConnectPeer(const UdpAddr* peer, const UdpAddr& relayServerIn, const std::string& relayKey,
     int punchTimeoutMs, bool forceRelay)
 {
+    m_linkStartMs = NowMs();
     UdpAddr relayServer = relayServerIn;
     const bool relayResolved = ResolveHost(relayServerIn.host, &relayServer.host);   // m_remoteAddr must equal the packets' source (an IPv4 string)
     m_acceptPunch = (peer != nullptr && peer->valid() && !forceRelay);
@@ -562,6 +584,7 @@ RouteKind UdpBridge::ConnectPeer(const UdpAddr* peer, const UdpAddr& relayServer
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(punchTimeoutMs);
         while (!m_stop && std::chrono::steady_clock::now() < deadline)
         {
+            ++m_txP;
             SendTo(*peer, BuildControlPacket('P', std::string()));
             Control c;
             if (WaitControl("A", 100, &c))
@@ -586,6 +609,8 @@ RouteKind UdpBridge::ConnectPeer(const UdpAddr* peer, const UdpAddr& relayServer
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
     while (!m_stop && std::chrono::steady_clock::now() < deadline)
     {
+        if (m_relayStartMs.load() == 0) { m_relayStartMs = NowMs(); }
+        ++m_txR;
         SendTo(relayServer, BuildControlPacket('R', relayKey));
         Control c;
         if (WaitControl("K", 200, &c))

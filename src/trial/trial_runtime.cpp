@@ -56,6 +56,12 @@ struct Offsets
     // 受け身が取れない残り時間（16ビット）。実機（2026-12-25）で確認: 当たると入り、ヒットストップのあと、1フレームに 3 ずつ減って 0 になる。
     // コンボが進むほど、入る値が小さくなる（茜の屈弱 96 → 89 → 屈中 83）
     int untech = 0x124;
+    // 補正。実機（Revival 1.02h、2026-12-26。長森のお手本 3 本を、外から記録して確認）: 攻める側の +0x174（32ビット）が、いまのコンボのヒット数
+    // （コンボが切れると 0）、+0x178（double）が、いまの補正の 100 倍（10000 = 100%。次の1発にかかる値）。当たるたびに、技ごとの率を掛けて下がり
+    // （長森: 屈弱 0.94、屈中 0.93、屈強の各段 0.98）、IC で 5000 増え（9400 → 14400）、コンボが切れると 10000 に戻る。
+    // 確かめかた: 同じ技の受身不能 ÷ 補正が、どの位置でも同じ（J中: 95.8 前後）。ダメージ ÷（補正 × 根性 × RF の分）も同じ（J中 400、D強 650）。
+    // ただし、ダメージにかかるのは 100% まで（IC で 144% になった直後の J中 も、100% のダメージ）。受身不能には、100% を超えた分もかかる。
+    int comboHits = 0x174, correction = 0x178;
     int spMax = 3000;
     bool autoReset = true;  // 成功・失敗のあと、自動で、位置とゲージを戻す
     bool refill = true;     // コンボの外では、1P のゲージと、相手の体力を、満たしておく
@@ -353,6 +359,8 @@ void LoadOnce()
     g_off.rf = num(L"OffRf", g_off.rf);
     g_off.spMax = num(L"SpMax", g_off.spMax);
     g_off.untech = num(L"OffUntech", g_off.untech);
+    g_off.comboHits = num(L"OffComboHits", g_off.comboHits);
+    g_off.correction = num(L"OffCorrection", g_off.correction);
     g_off.autoReset = num(L"AutoReset", 1) != 0;
     g_off.refill = num(L"Refill", 1) != 0;
     g_off.saveDemo = num(L"SaveDemo", 0) != 0;
@@ -470,6 +478,7 @@ struct Players
     bool ok = false; int move[2] = {-1, -1}; int hp[2] = {-1, -1}; int hitCount = -1; char name[24] = {}; char name2[24] = {}; uint32_t ptr[2] = {0, 0}; double x[2] = {0, 0}, y[2] = {0, 0};
     int sp[2] = {-1, -1}; double rf[2] = {-1.0, -1.0};   // ゲージ（読めなければ、負の値）
     int untech = -1;                                      // 2P の、受け身が取れない残り時間
+    double correction = -1.0;                             // 1P の、いまの補正（%）。コンボの外・読めないときは、負の値
 };
 
 bool SafeWrite(uintptr_t addr, const void* src, size_t n)
@@ -506,6 +515,14 @@ Players ReadPlayers()
     {
         uint16_t ut = 0;
         if (SafeRead(p[1] + static_cast<uint32_t>(g_off.untech), &ut, 2) && ut < 2000) { r.untech = ut; }
+    }
+    if (g_off.correction >= 0 && g_off.comboHits >= 0)
+    {
+        // ゲームが数えている、1P のコンボの間だけ（切れると、ゲームが 100% に戻すので、その値は使わない）
+        int32_t hits = 0;
+        double c100 = 0.0;
+        if (SafeRead(p[0] + static_cast<uint32_t>(g_off.comboHits), &hits, 4) && hits > 0 && hits < 1000 &&
+            SafeRead(p[0] + static_cast<uint32_t>(g_off.correction), &c100, 8) && c100 > 0.0 && c100 <= 100000.0) { r.correction = c100 / 100.0; }
     }
     if (g_off.hitCount >= 0)
     {
@@ -1265,6 +1282,7 @@ void FrameTick()
         sf.defStunned = f.defStunned;
         for (int k = 0; k < 2; ++k) { sf.sp[k] = p.sp[k]; sf.rf[k] = p.rf[k]; }
         sf.untech = p.untech;
+        sf.correction = p.correction;
         g_stats.Feed(sf);
     }
 
@@ -1980,6 +1998,7 @@ bool GetHud(Hud* out)
             std::snprintf(buf, sizeof(buf), "%d > %d", ci.hpBefore, ci.hpAfter);
             h.info.push_back({{"HP", buf}});   // ヒット数は、ゲームの表示（左上）にあるので、出さない
             if (ci.untech >= 0) { h.info.back().push_back({netplay::i18n::Tr("Untechable"), num("%d", ci.untech)}); }
+            if (ci.correction >= 0.0) { std::snprintf(buf, sizeof(buf), "%.1f%%", ci.correction); h.info.back().push_back({netplay::i18n::Tr("Scaling"), buf}); }
         }
         if (ci.gauges)
         {

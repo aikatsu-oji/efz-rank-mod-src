@@ -18,6 +18,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -193,6 +194,81 @@ void LogMatchState(const char* when)
         static_cast<unsigned>(ctx.rawScreen), static_cast<unsigned>(ctx.gameModeRaw),
         static_cast<unsigned>(Peek45(ctx.charselectContext)), static_cast<unsigned>(Peek45(ctx.battleContext)), static_cast<unsigned>(Peek45(ctx.resultContext)),
         fr::CurrentStateName(), fr::HasPendingReturn() ? 1 : 0);
+}
+
+// 診断: ホストの待ち受けが始まらなかったときに、ログへ残す（原因を、あとから絞るため）。個人情報・IP は出さない。
+// UDP ポートを持っているプロセスの PID（iphlpapi を、実行時に読む: ビルドの設定を増やさない）。見つからなければ 0、調べられなければ -1。
+long UdpPortOwnerPid(uint16_t port)
+{
+    HMODULE ip = LoadLibraryA("iphlpapi.dll");
+    if (ip == nullptr) { return -1; }
+    using Fn = DWORD(WINAPI*)(PVOID, PDWORD, BOOL, ULONG, int, ULONG);
+    const Fn fn = reinterpret_cast<Fn>(GetProcAddress(ip, "GetExtendedUdpTable"));
+    long owner = -1;
+    if (fn != nullptr)
+    {
+        DWORD size = 0;
+        fn(nullptr, &size, FALSE, 2 /*AF_INET*/, 1 /*UDP_TABLE_OWNER_PID*/, 0);
+        std::string buf(size + 4096, '\0');
+        size = static_cast<DWORD>(buf.size());
+        if (fn(&buf[0], &size, FALSE, 2, 1, 0) == NO_ERROR)
+        {
+            struct Row { DWORD localAddr; DWORD localPort; DWORD pid; };
+            const DWORD count = *reinterpret_cast<const DWORD*>(buf.data());
+            const Row* rows = reinterpret_cast<const Row*>(buf.data() + sizeof(DWORD));
+            owner = 0;
+            for (DWORD i = 0; i < count; ++i)
+            {
+                const uint16_t lp = static_cast<uint16_t>(((rows[i].localPort & 0xFF) << 8) | ((rows[i].localPort >> 8) & 0xFF));
+                if (lp == port) { owner = static_cast<long>(rows[i].pid); break; }
+            }
+        }
+    }
+    FreeLibrary(ip);
+    return owner;
+}
+
+// efz.exe と EfzRevival.exe が、いくつ動いているか（前の対戦のヘルパーが残っていないかを見る）。
+void CountGameProcesses(int* efz, int* revival)
+{
+    *efz = 0; *revival = 0;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) { return; }
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe))
+    {
+        do
+        {
+            if (_wcsicmp(pe.szExeFile, L"efz.exe") == 0) { ++*efz; }
+            else if (_wcsicmp(pe.szExeFile, L"EfzRevival.exe") == 0) { ++*revival; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+// 待ち受けが、30秒たっても始まらなかった: 状態をログに残して、サーバーへ送る理由（小文字・数字・_ だけ、40文字まで）を返す。
+const char* DescribeHostListenerTimeout(const netplay::bridge::HostListenerObservation& obs, uint32_t waitedMs)
+{
+    const auto st = netplay::bridge::GetStatus();
+    const bool starting = netplay::bridge::IsSessionStartInProgress();
+    const long udpOwner = UdpPortOwnerPid(kRevivalPort);
+    int efz = 0, revival = 0;
+    CountGameProcesses(&efz, &revival);
+    const char* detail = "host_listener_no_line";
+    if (ranked::StartFailedAfter(st.phase, st.phaseTick, g.startCallTick)) { detail = "host_start_failed"; }   // a Failed of THIS start (one left over from an earlier attempt does not count)
+    else if (starting) { detail = "host_listener_starting"; }
+    else if (obs.available && !obs.processMatches) { detail = "host_listener_pid_mismatch"; }
+    else if (obs.available && !obs.portMatches) { detail = "host_listener_port_mismatch"; }
+    mod::Log("ranked_match: host listener did not start (%s): waited=%lu ms phase=%s err='%s' consoleErr='%s' startInProgress=%d statusPid=%u "
+             "| observed available=%d serial=%u pid=%u expectedPidKnown=%d pidMatches=%d port=%u portMatches=%d "
+             "| udp port %u owner pid=%ld (this process %lu) | efz.exe=%d EfzRevival.exe=%d",
+             detail, static_cast<unsigned long>(waitedMs), netplay::bridge::PhaseToString(static_cast<NetbridgePhase>(st.phase)), st.errorMsg, st.consoleErrorText,
+             starting ? 1 : 0, static_cast<unsigned>(st.processId),
+             obs.available ? 1 : 0, static_cast<unsigned>(obs.serial), static_cast<unsigned>(obs.processId), obs.expectedProcessKnown ? 1 : 0, obs.processMatches ? 1 : 0,
+             static_cast<unsigned>(obs.port), obs.portMatches ? 1 : 0,
+             static_cast<unsigned>(kRevivalPort), udpOwner, static_cast<unsigned long>(GetCurrentProcessId()), efz, revival);
+    return detail;
 }
 
 void RaiseAbort(const char* reason, const char* log)
@@ -559,6 +635,7 @@ void Tick()
             if (ranked::StartFailedAfter(stw.phase, stw.phaseTick, g.startCallTick))
             {
                 mod::Log("ranked_match: the game could not start our session (%s)", stw.errorMsg);
+                (void)DescribeHostListenerTimeout(obs, now - g.stateTick);   // the same diagnosis lines (bridge phase, observation, UDP 10800 owner, process counts); the detail below stays "start_session_failed"
                 RaiseAbort("self", "start_session_failed");
                 return;
             }
@@ -577,7 +654,7 @@ void Tick()
         }
         else if (now - g.stateTick > static_cast<uint32_t>(kHostReadyWaitMs))
         {
-            RaiseAbort("self", "host_listener_timeout");
+            RaiseAbort("self", DescribeHostListenerTimeout(obs, now - g.stateTick));
         }
         return;
     }

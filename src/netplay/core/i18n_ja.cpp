@@ -920,6 +920,7 @@ extern const Entry kJapanese[] = {
     {"Max", "最大"},
     {"You", "自分"},
     {"Untechable", "受身不能"},
+    {"Scaling", "次の補正"},
     {"Cleared x%d", "クリア %d回"},
     {"Multi Menu > Combo Trial: change   (F11 / F6)", "マルチメニュー > コンボトライアル: お題の切り替え   (F11 / F6)"},
     {"Multi Menu > Combo Trial   (F6: close)", "マルチメニュー > コンボトライアル   (F6: 閉じる)"},

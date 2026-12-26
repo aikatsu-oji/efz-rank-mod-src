@@ -2,7 +2,7 @@
 
 namespace netplay::build_info
 {
-inline constexpr const char* kVersion = "0.1.28";
+inline constexpr const char* kVersion = "0.1.29";
 inline constexpr const char* kBuildTimestamp = __DATE__ " " __TIME__;
 inline constexpr const char* kDisplayName = "EFZ Rank Mod";
 // Test builds only (CMake cache entry EFZ_BUILD_LABEL of the build folder; empty for a release build): shown next to the version and in

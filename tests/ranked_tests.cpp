@@ -667,6 +667,13 @@ static void TestUdpBridge()
         ra = a.ConnectPeer(&pb, serverAddr, "key-a", 3000, false);
         tb.join();
         CHECK(ra == RouteKind::Direct && rb == RouteKind::Direct);
+        {
+            // link diagnosis in the stats line: counts of the control packets received by kind, packets sent while linking, and when
+            const std::string da = a.DescribeStats();
+            CHECK(da.find("link rx P=") != std::string::npos && da.find("queueDrop=") != std::string::npos && da.find("link tx P=") != std::string::npos);
+            CHECK(da.find("firstK=-1ms") != std::string::npos && da.find("relayStart=-1ms") != std::string::npos);   // a direct route never used the relay
+            CHECK(da.find("link tx P=0 ") == std::string::npos);                                                       // it did send punches
+        }
 
         // 本物の Revival の代わり: ホスト側は待ち受け、ゲスト側は、ブリッジに接続する
         uint16_t revivalPort = 0;

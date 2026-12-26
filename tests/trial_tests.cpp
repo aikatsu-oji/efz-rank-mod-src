@@ -355,6 +355,27 @@ static void TestComboStats()
     CHECK(!st2.Info().live);
     st2.Reset();
     CHECK(st2.Info().maxDamage == 0 && st2.Info().hpBefore == -1);
+    // 補正: コンボの間は、いまの値。当たりの間に変わっても（IC）、追う。コンボが終わったら、最後の値のまま。次のコンボで、消してから入れ直す
+    ComboStats st3;
+    auto cf = [](int hp, int stunned, double corr) { StatsFrame f; f.defHp = hp; f.defStunned = stunned; f.correction = corr; return f; };
+    st3.Feed(cf(9999, 0, -1.0));
+    CHECK(st3.Info().correction < 0.0);
+    st3.Feed(cf(9700, 1, 94.0));
+    CHECK(st3.Info().live && st3.Info().correction == 94.0);
+    st3.Feed(cf(9700, 1, 144.0));                              // IC
+    CHECK(st3.Info().correction == 144.0);
+    st3.Feed(cf(9300, 1, 124.5));
+    CHECK(st3.Info().hits == 2 && st3.Info().correction == 124.5);
+    st3.Feed(cf(9300, 1, -1.0));                               // ゲームが、先にコンボを終わらせた: 最後の値のまま
+    CHECK(st3.Info().live && st3.Info().correction == 124.5);
+    for (int i = 0; i < 3; ++i) { st3.Feed(cf(9300, 0, -1.0)); }
+    CHECK(!st3.Info().live && st3.Info().correction == 124.5);
+    st3.Feed(cf(9300, 0, 100.0));                              // コンボの外の値は、写さない
+    CHECK(st3.Info().correction == 124.5);
+    st3.Feed(cf(9100, 1, -1.0));                               // 次のコンボ。補正が読めない: 前のコンボの値を、残さない
+    CHECK(st3.Info().live && st3.Info().hits == 1 && st3.Info().correction < 0.0);
+    st3.Feed(cf(9100, 1, 93.0));
+    CHECK(st3.Info().correction == 93.0);
 }
 
 void TestPadKeys()

@@ -206,6 +206,7 @@ void ComboStats::Feed(const StatsFrame& f, const JudgeOptions& options)
             m_info.hits = 0;
             m_info.damage = 0;
             m_info.hpBefore = m_prev.defHp;
+            m_info.correction = -1.0;
             m_base = m_prev;
         }
         const int damage = m_prev.defHp - f.defHp;
@@ -224,6 +225,8 @@ void ComboStats::Feed(const StatsFrame& f, const JudgeOptions& options)
         // 体力が増えた（戻された）とき、または、相手が動けるようになったとき: コンボは終わり。数字は、次のコンボまで残す
         if ((m_havePrev && f.defHp > m_prev.defHp) || ComboEnded(frame, options, &m_sinceHit, &m_freeRun)) { m_info.live = false; }
     }
+    // 補正: コンボの間だけ、ゲームの値を写す（IC で、当たりと当たりの間にも変わる）。ゲームが先にコンボを終わらせて、値を戻したあとは、写さない（負の値で来る）
+    if (m_info.live && f.correction >= 0.0) { m_info.correction = f.correction; }
     if (m_info.live)
     {
         // ゲージの増減は、コンボの始まり（最初の1発の、直前）から

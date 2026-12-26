@@ -130,6 +130,14 @@ private:
     int m_peerLogs = 0;           // worker thread only
     std::atomic<uint64_t> m_ctlIn{0};
     std::atomic<uint64_t> m_ctlFail{0};
+    // link diagnosis (control packets received by kind, sent while linking, and when): shown in DescribeStats(). Counters only; no addresses, names or tokens.
+    std::atomic<uint64_t> m_rxP{0}, m_rxA{0}, m_rxK{0}, m_rxY{0}, m_rxOther{0};   // received control packets by kind (other = any other kind)
+    std::atomic<uint64_t> m_ctlQueueDrop{0};                                      // control packets thrown away because the waiting queue was full
+    std::atomic<uint32_t> m_ctlQueueMax{0};                                       // the longest the waiting queue ever got
+    std::atomic<uint64_t> m_txP{0}, m_txR{0};                                     // P (punch) / R (relay registration) sent while linking
+    std::atomic<uint64_t> m_linkStartMs{0};                                       // ConnectPeer started
+    std::atomic<uint64_t> m_relayStartMs{0};                                      // the relay stage started (0: never)
+    std::atomic<uint64_t> m_firstKMs{0}, m_lastKMs{0};                            // the first / last K (the relay's answer to R) arrived
     // every sendto through SendTo (control and data): ok / failed (with the last WSA error) / not attempted (no socket or bad address)
     std::atomic<uint64_t> m_txOk{0}, m_txFail{0}, m_txSkipped{0};
     std::atomic<int> m_txLastErr{0};
