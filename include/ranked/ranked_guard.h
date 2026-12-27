@@ -6,6 +6,7 @@
 //  3. セッションの開始が、いまの開始のあとで失敗したときは、待たずに中断する。
 #include <cstdint>
 #include <string>
+#include <cctype>
 
 #include "netplay/core/menu_model.h"
 
@@ -50,6 +51,23 @@ inline bool HostListenerIsOurs(bool available, bool processMatches, bool portMat
 inline bool LeaveScreenStuck(int rawScreen)
 {
     return rawScreen == 6 || rawScreen == 8;
+}
+
+// 初めての登録の名前: 初期値のままの名前（Revival の初期値 "EFZplayer"、空）か。そうなら、入力欄を空にして、自分で決めてもらう
+// （この名前の人が増えると、ランキングや対戦相手の表示で見分けがつかない。2026-12-27: 登録71件のうち16件）。大文字・小文字は区別しない。
+inline bool IsDefaultPlayerName(const std::string& name)
+{
+    size_t b = 0, e = name.size();
+    while (b < e && (name[b] == ' ' || name[b] == '\t')) { ++b; }
+    while (e > b && (name[e - 1] == ' ' || name[e - 1] == '\t')) { --e; }
+    if (b == e) { return true; }
+    static const char kDefault[] = "efzplayer";
+    if (e - b != sizeof(kDefault) - 1) { return false; }
+    for (size_t i = 0; i < e - b; ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(name[b + i])) != kDefault[i]) { return false; }
+    }
+    return true;
 }
 
 // host の待ち受けが、ヘルパー（今回のプロセス）のものなのに、10800 以外のポートで開いたとき:

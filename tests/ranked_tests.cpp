@@ -923,6 +923,9 @@ void TestRankedGuard()
     // screens the game cannot be led back from while a match is found: settings (6) and replay select (8) only
     CHECK(LeaveScreenStuck(6) && LeaveScreenStuck(8));
     for (int sc : {0, 1, 2, 3, 4, 5, 7, 255}) { CHECK(!LeaveScreenStuck(sc)); }
+    // first-registration name: the untouched defaults are blank-initialised so the person has to choose
+    CHECK(IsDefaultPlayerName("") && IsDefaultPlayerName("  ") && IsDefaultPlayerName("EFZplayer") && IsDefaultPlayerName("EfzPlayer") && IsDefaultPlayerName("efzplayer ") && IsDefaultPlayerName(" EFZPLAYER"));
+    CHECK(!IsDefaultPlayerName("EFZplayer2") && !IsDefaultPlayerName("Efz Player") && !IsDefaultPlayerName("taro") && !IsDefaultPlayerName("\xE3\x81\xB2\xE3\x82\x85\xE3\x81\xAA"));
     // host listener on the wrong port: the detail carries the port (<= 40 chars, [a-z0-9_]); give up after 5 s, not before
     CHECK(HostPortMismatchDetail(10801) == "host_listener_port_mismatch_10801");
     CHECK(HostPortMismatchDetail(65535).size() <= 40);

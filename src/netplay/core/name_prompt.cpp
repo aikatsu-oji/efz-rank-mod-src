@@ -238,6 +238,26 @@ bool Ask(std::string* nameUtf8, const std::string& initialUtf8)
     return RunPrompt(st, nameUtf8);
 }
 
+bool AskNew(std::string* nameUtf8, const std::string& initialUtf8)
+{
+    if (nameUtf8 == nullptr) { return false; }
+    wchar_t testName[64] = {};
+    if (GetEnvironmentVariableW(L"EFZ_RANK_TEST_NAME", testName, 63) > 0)   // 自動試験用
+    {
+        *nameUtf8 = ToUtf8(Trim(testName));
+        return !nameUtf8->empty();
+    }
+    State st;
+    if (!initialUtf8.empty())
+    {
+        const int wn = MultiByteToWideChar(CP_UTF8, 0, initialUtf8.data(), static_cast<int>(initialUtf8.size()), nullptr, 0);
+        if (wn > 0) { st.initial.assign(static_cast<size_t>(wn), L'\0'); MultiByteToWideChar(CP_UTF8, 0, initialUtf8.data(), static_cast<int>(initialUtf8.size()), &st.initial[0], wn); }
+        if (st.initial.size() > static_cast<size_t>(kMaxChars)) { st.initial.resize(kMaxChars); }
+    }
+    st.prompt = L"ランクマッチで使う名前を決めてください（1〜20文字）。\nランキングや対戦相手に、この名前が出ます。あとから、プロフィールで変えられます。";
+    return RunPrompt(st, nameUtf8);
+}
+
 bool AskCode(std::string* codeUtf8)
 {
     if (codeUtf8 == nullptr) { return false; }

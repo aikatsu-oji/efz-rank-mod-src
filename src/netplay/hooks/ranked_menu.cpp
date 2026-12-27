@@ -176,6 +176,9 @@ bool g_queueAllowed = false;
 bool g_configChecked = false;
 std::string g_sessionMessage;               // 画面に出す、案内（探せない理由など）
 std::string g_playerName;
+std::atomic<bool> g_registerBusy{false};   // the name window is open, or the registration is running
+// 未登録のときの表示: 窓を出して登録中なら「登録中」、取り消したあとなら「名前を入れてください」
+inline const char* RegisterHint() { return g_registerBusy.load() ? "REGISTERING..." : "ENTER YOUR NAME TO REGISTER"; }
 std::string g_udpHost;
 int g_udpPort = 0;
 ranked::UdpBridge* g_bridge = nullptr;      // 探し始めてから、対戦が終わるまで。観測したアドレスと、中継を、同じソケットで使う
@@ -1290,7 +1293,7 @@ void BuildProfileLines(DialogInfo* p)
     };
     if (g_snap.phase == Phase::Loading || g_snap.phase == Phase::Idle) { add(0, "..."); return; }
     if (g_snap.phase == Phase::Failed) { add(0, "ERROR: " + g_snap.error); return; }
-    if (!g_snap.registered) { add(0, "REGISTERING..."); return; }
+    if (!g_snap.registered) { add(0, RegisterHint()); return; }
     char buf[128] = {};
     add(2, g_snap.haveMe ? WithTitle(g_snap.me.name, g_snap.me.title) : g_playerName, "", g_snap.haveMe ? TierText(g_snap.me.rank) : std::string());
     const ranked::ProfileDetail& d = g_snap.detail;
@@ -1373,7 +1376,7 @@ void BuildReplayLines(DialogInfo* p)
     };
     if (g_snap.phase == Phase::Loading || g_snap.phase == Phase::Idle) { add(0, "..."); return; }
     if (g_snap.phase == Phase::Failed) { add(0, "ERROR: " + g_snap.error); return; }
-    if (!g_snap.registered) { add(0, "REGISTERING..."); return; }
+    if (!g_snap.registered) { add(0, RegisterHint()); return; }
     add(1, Tr("Replays"));
     if (!g_snap.haveReplays) { add(0, "-"); return; }
     if (g_snap.replays.empty()) { add(0, Tr("No replays yet.")); return; }
@@ -1958,7 +1961,7 @@ void BuildReplaySub(DialogInfo* p)
     p->subFilterSel = g_rs.filterFocus ? g_rs.filterSel : -1;
     p->subFilterOn[0] = g_rs.mode != 0; p->subFilterOn[1] = g_rs.mine; p->subFilterOn[2] = g_rs.video;
     if (!g_rs.note.empty() && NowMs() < g_rs.noteUntilMs) { p->subNote = g_rs.note; }
-    if (!g_snap.registered && g_snap.phase == Phase::Ready) { add(p->subRows, 0, "REGISTERING..."); return; }
+    if (!g_snap.registered && g_snap.phase == Phase::Ready) { add(p->subRows, 0, RegisterHint()); return; }
     if (g_rs.busy && g_rs.items.empty()) { add(p->subRows, 0, "..."); return; }
     if (g_rs.failed) { add(p->subRows, 0, Tr("Could not load the replays")); return; }
     if (g_rs.items.empty()) { add(p->subRows, 0, Tr("No replays yet.")); return; }
@@ -2466,7 +2469,7 @@ void UpdateDialogLocked()
         const std::string wantNow = WantMode();
         if (g_snap.phase == Phase::Ready && !g_snap.registered)
         {
-            p.status = "REGISTERING...";
+            p.status = RegisterHint();
         }
         else if (v.phase == ranked::SessionPhase::Queued)
         {
@@ -4322,8 +4325,6 @@ void EnsureChatConnectionLocked()
     if (!g_client->Start(g_serverUrl, g_token)) { g_session.OnClosed(0, "start failed"); }
 }
 
-std::atomic<bool> g_registerBusy{false};
-
 void SetNotice(const std::string& text)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -4335,7 +4336,17 @@ void SetNotice(const std::string& text)
 // 自動で登録（名前は EfzRevival.ini から）→ config.json に保存 → 読み直し。ゲームを止めないよう、別のスレッドで行う。
 void RegistrationWorker()
 {
-    const std::string name = netplay::name_prompt::AutoName();   // 窓は出さない: EfzRevival.ini の名前で、自動で登録する（変えるときは、プロフィールから）
+    // 初めての登録: 名前を、自分で決めてもらう。EfzRevival.ini の名前が、初期値のまま（EFZplayer・空）なら、空の欄で出す（同じ名前の人が増えるため）。
+    // 初期値のままでない名前（本人が Revival に入れた名前）は、入力欄に入れておく。
+    const std::string iniName = netplay::name_prompt::AutoName();
+    std::string name;
+    if (!netplay::name_prompt::AskNew(&name, ranked::IsDefaultPlayerName(iniName) ? std::string() : iniName))
+    {
+        mod::Log("ranked_menu: registration cancelled (no name given)");
+        SetNotice("REGISTRATION CANCELLED - OPEN THE MENU AGAIN TO ENTER A NAME");
+        g_registerBusy = false;
+        return;
+    }
     const bool dev = ranked::UseDevConfig();
     const std::wstring dir = ranked::ConfigDirOverrideFromEnv();
     ranked::RankConfig cfg;
@@ -4356,6 +4367,7 @@ void RegistrationWorker()
         return;
     }
     mod::Log("ranked_menu: registered (name length %d)", static_cast<int>(name.size()));
+    if (name != iniName) { netplay::hooks::internal::SaveNetplayNicknameToIni(name); }   // EfzRevival.ini の Name も同じ名前にする（ロビーの名前もこれになる）
     SetNotice("REGISTERED - YOU CAN CHANGE THE NAME IN THE PROFILE");
     g_registerBusy = false;
     StartFetch();   // 読み直す（登録済みの表示に変わり、探せるようになる）
@@ -4517,7 +4529,7 @@ void StartSearchLocked(const char* mode)
     }
     if (!g_configChecked || !g_queueAllowed)
     {
-        g_sessionMessage = g_snap.registered ? "NOT AVAILABLE YET" : (g_configChecked ? "REGISTERING..." : "REGISTERING...");
+        g_sessionMessage = g_snap.registered ? "NOT AVAILABLE YET" : RegisterHint();
         g_localNotice = g_sessionMessage;
         g_localNoticeUntilMs = NowMs() + 4000;
         return;

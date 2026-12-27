@@ -10,6 +10,10 @@ namespace netplay::name_prompt
 // 環境変数 EFZ_RANK_TEST_NAME（変更のときは EFZ_RANK_TEST_RENAME）があれば、窓を出さずに、その名前を返す（自動試験用）。
 bool Ask(std::string* nameUtf8, const std::string& initialUtf8 = std::string());
 
+// 初めての登録: 入力欄の初期値を、呼ぶ側が決める（空でもよい。空なら、空の欄で出す）。OK で true。
+// 環境変数 EFZ_RANK_TEST_NAME があれば、窓を出さずに、その名前を返す（自動試験用）。
+bool AskNew(std::string* nameUtf8, const std::string& initialUtf8);
+
 // 引き継ぎコードの入力窓（XXXXX-XXXXX）。OK で true。環境変数 EFZ_RANK_TEST_CLAIM_CODE があれば、窓を出さずに、それを返す（自動試験用）。
 bool AskCode(std::string* codeUtf8);
 
