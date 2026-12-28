@@ -67,6 +67,7 @@ void Session::NoteProfile(const json::Value& v)
     if (!m_myPlacement)
     {
         m_myRankName = rank->StringOr("name");
+        m_myTier = static_cast<int>(rank->NumberOr("tier", -1.0));
         m_myPoints = static_cast<int>(rank->NumberOr("points", 0.0));
     }
 }
@@ -236,6 +237,7 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
         {
             m_offer.opponentName = opp->StringOr("name");
             m_offer.opponentRank = opp->StringOr("rank");
+            m_offer.opponentTier = static_cast<int>(opp->NumberOr("rankTier", -1.0));
             m_offer.opponentTitle = ParseTitleRef(*opp);
         }
         if (m_offer.matchId.empty()) { return; }
@@ -270,6 +272,7 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
             m_myRankKnown = m_myPlacement = m_deltaKnown = false;
             m_endKind = m_lastEndKind = 0;
             m_myRankName.clear();
+            m_myTier = -1;
             m_myPoints = m_pointsDelta = 0;
             m_startPending = true;
             m_resultLine.clear();
@@ -446,6 +449,7 @@ SessionView Session::View(uint64_t nowMs) const
     v.myRankKnown = m_myRankKnown;
     v.myPlacement = m_myPlacement;
     v.myRankName = m_myRankName;
+    v.myTier = m_myTier;
     v.myPoints = m_myPoints;
     v.pointsDeltaKnown = m_deltaKnown;
     v.pointsDelta = m_pointsDelta;

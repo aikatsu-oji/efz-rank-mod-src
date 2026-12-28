@@ -68,6 +68,7 @@ if(MSVC)
         src/netplay/hooks/debug_overlay.cpp
         src/netplay/core/video_player.cpp
         src/netplay/core/chara_art.cpp
+        src/netplay/core/title_plate.cpp
         PROPERTIES COMPILE_OPTIONS "/utf-8")
 endif()
 
@@ -137,6 +138,7 @@ add_library(efz_netplay_mod SHARED
     src/netplay/core/build_label.cpp
     src/netplay/core/video_player.cpp
     src/netplay/core/chara_art.cpp
+    src/netplay/core/title_plate.cpp
     src/netplay/core/connection_check.cpp
     src/netplay/core/validation.cpp
     src/netplay/core/version_compare.cpp

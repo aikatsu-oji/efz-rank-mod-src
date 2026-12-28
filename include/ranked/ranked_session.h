@@ -30,6 +30,7 @@ struct MatchOffer
     std::string mode;
     std::string opponentName;
     std::string opponentRank;
+    int opponentTier = -1;         // the number of opponentRank; -1 = not sent (older server) or in placement games
     TitleRef opponentTitle;
     int acceptWithinMs = 20000;
     bool replayBoth = false;
@@ -65,6 +66,7 @@ struct SessionView
     bool myRankKnown = false;      // false: no result has arrived yet
     bool myPlacement = false;      // still in placement games (no rank)
     std::string myRankName;        // tier name from the server (e.g. "二段")
+    int myTier = -1;               // its number
     int myPoints = 0;
     bool pointsDeltaKnown = false; // ranked only: at least one game changed the points
     int pointsDelta = 0;           // sum over the games of this match
@@ -140,7 +142,7 @@ private:
     int m_gamesSettled = 0;
     bool m_myRankKnown = false, m_myPlacement = false, m_deltaKnown = false;
     std::string m_myRankName;
-    int m_myPoints = 0, m_pointsDelta = 0;
+    int m_myPoints = 0, m_pointsDelta = 0, m_myTier = -1;
     std::string m_resultLine;
     std::vector<std::string> m_newTitles;   // 称号の id: game.result / match.result の newTitles（サーバーは1度しか知らせない）。取り出すまで、ためる
     std::vector<std::string> m_outbox;

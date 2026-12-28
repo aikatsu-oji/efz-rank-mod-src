@@ -21,6 +21,7 @@
 #include "netplay/bridge/takeover_internal.h"
 #include "netplay/hooks/menu_query.h"
 #include "netplay/core/video_player.h"
+#include "netplay/core/title_plate.h"
 #include "ranked/auto_restart.h"
 #include "ranked/chat_phrases.h"
 #include "ranked/between_sync.h"
@@ -54,6 +55,7 @@
 #include <memory>
 #include <map>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -291,6 +293,7 @@ uint64_t g_titleNoteUntilMs = 0;
 std::atomic<bool> g_titleBusy{false};
 std::atomic<uint64_t> g_lastFetchMs{0};
 int g_subSel = 0;      // ランキング・リプレイの全画面: 選んでいる行
+constexpr size_t kListMax = 500;   // ランキング・プレイヤー一覧で、出す人数の上限
 int g_subCount = 0;    // その行の数（画面を作るときに更新する）
 bool g_fromMulti = false;   // チャット・バトル設定を、マルチメニューのタイルから開いた: 戻るで、マルチメニューへ戻る（閉じない）
 int g_netSel = 0;      // EFZ Network の中で選んだカード（0: ランキング / 1: リプレイ / 2: プレイヤー）
@@ -341,6 +344,7 @@ bool g_noDown = false;
 bool g_gMoveDown = false;
 int g_dialogSel = 0;
 // [Debug] 見本のリザルト画面（画面の確認用。対戦は無い）。値: 1 = 2人とも選択中、2 = 相手は「続ける」、3 = 相手は「やめる」、4 = 自分が「続ける」を選んで、待っている
+const bool g_previewTopRanks = std::getenv("EFZ_PREVIEW_TOP_RANKS") != nullptr;   // 見本の段位を、上位の段位にする（画像の確認用。続ける／やめるの見本は、リザルト画面でなくても出す）
 const int g_previewBetween = std::getenv("EFZ_PREVIEW_BETWEEN") != nullptr ? std::atoi(std::getenv("EFZ_PREVIEW_BETWEEN")) : 0;
 // 試験用: 見本のカードが出て 1.5 秒たったら、ゲームの更新を止める（相手が居なくなって画面を残している状態の、入力と描画を、1台で確かめる）。
 const int g_previewFreeze = std::getenv("EFZ_PREVIEW_FREEZE") != nullptr ? std::atoi(std::getenv("EFZ_PREVIEW_FREEZE")) : 0;
@@ -1178,6 +1182,8 @@ void HandleDialogKeysLocked()
 }
 
 std::string TierText(const ranked::RankInfo& r);
+void NoteRankImage(const std::string& rankName, int tier);
+const ranked::SessionView* PreviewSession();
 
 // プロフィールのタブの中身（g_mutex を持って呼ぶ）
 // 名前の前に称号を付ける（「【初段】aikatsu.」）。称号が分からなければ、名前だけ
@@ -1191,6 +1197,7 @@ std::string WithTitle(const std::string& name, const ranked::TitleRef& ref)
         // Names from the server: new titles show up without a mod update. Japanese is used only when the screen font can draw it.
         const std::string text = ranked::CatalogTitleText(*cat, titleId, netplay::i18n::IsTranslationActive(), titleChar, titleYears,
                                                           [](const std::string& s) { return netplay::debug_overlay::SettingsFontHasText(s); });
+        if (!text.empty()) { netplay::title_plate::NoteText(text, ranked::TitleImageId(*cat, ref, netplay::i18n::IsTranslationActive())); }   // プレート画像があれば、描画側が、この文字の代わりに出す
         return text.empty() ? name : std::string("[") + text + "] " + name;
     }
     const std::string en = ranked::TitleEnglish(titleId);
@@ -1414,12 +1421,15 @@ void BuildReplayLines(DialogInfo* p)
 
 // ランキング・リプレイの全画面（SF6 の並び）: 一覧と、カード（g_mutex を持って呼ぶ）
 // ---- リプレイの画面（ランチャー版と同じ: サーバーの全リプレイを検索 → 試合 → 本 → ゲームの REPLAY 枠へ保存 / 動画を開く）
-constexpr int kReplayPage = 20;
+constexpr int kReplayPage = 20;   // サーバーから 1 度に読む数。画面の 1 ページ（kReplayPageRows）の倍数にする
+static_assert(kReplayPage % kReplayPageRows == 0, "a server page must hold whole screen pages");
 struct ReplayUi
 {
     int mode = 0;                 // 0 すべて / 1 ランク / 2 フリー
     bool mine = false, video = false;
     int offset = 0, total = 0;
+    int shown = 0;                // いま items に入っている分の offset（読んでいる間は、offset と違う）
+    int nextSel = -1;             // 読み終わったら選ぶ行（ページ送りで、前後の分を読むとき）
     int level = 0;                // 0 試合の一覧 / 1 その試合の、本の一覧
     int matchSel = 0;             // level 1 に入ったときの、試合の一覧の位置
     bool filterFocus = false;
@@ -1454,15 +1464,32 @@ void ReplaySearchLocked()
         if (seq != g_rs.seq) { return; }   // もっと新しい検索が出ている
         g_rs.busy = false;
         g_rs.failed = !ok;
-        if (ok) { g_rs.items = std::move(res.items); g_rs.total = res.total; }
-        else { g_rs.items.clear(); g_rs.total = 0; mod::Log("ranked_menu: replay search failed (%s)", err.c_str()); }
+        if (ok)
+        {
+            g_rs.items = std::move(res.items); g_rs.total = res.total; g_rs.shown = offset;
+            if (g_rs.nextSel >= 0 && g_multi == 4 && g_panelTab == 4 && g_rs.level == 0) { g_subSel = g_rs.nextSel; }   // 多すぎる分は、画面を作るときに直る
+        }
+        g_rs.nextSel = -1;
+        if (!ok) { g_rs.items.clear(); g_rs.total = 0; mod::Log("ranked_menu: replay search failed (%s)", err.c_str()); }
     }).detach();
 }
 
 void LoadSavedListLocked();
 
+// 一覧の、全体で row 番目（0 から）の試合へ動く。読んである分の外なら、その分を読んでから動く
+void ReplayGoLocked(int row)
+{
+    if (g_rs.busy || row < 0 || row >= g_rs.total) { return; }
+    const int off = row / kReplayPage * kReplayPage;
+    if (off == g_rs.shown) { g_subSel = row - off; return; }
+    g_rs.offset = off;
+    g_rs.nextSel = row - off;
+    ReplaySearchLocked();
+}
+
 void ReplayEnterLocked()
 {
+    g_rs.items.clear(); g_rs.total = 0; g_rs.shown = 0; g_rs.nextSel = -1;
     g_rs.level = 0; g_rs.matchSel = 0; g_rs.offset = 0; g_rs.filterFocus = false; g_rs.filterSel = 0; g_rs.note.clear();
     g_subSel = 0;
     LoadSavedListLocked();
@@ -1679,6 +1706,7 @@ struct RankView
 {
     bool active = false, busy = false, failed = false;
     unsigned seq = 0;
+    int backSel = 0;    // 一覧で選んでいた行
     std::string id;
     ranked::Profile prof;
     ranked::ProfileDetail det;
@@ -1689,7 +1717,7 @@ void OpenRankViewLocked(const std::string& id)
 {
     if (id.empty()) { return; }
     g_rv = RankView();
-    g_rv.active = true; g_rv.busy = true; g_rv.id = id;
+    g_rv.active = true; g_rv.busy = true; g_rv.id = id; g_rv.backSel = g_subSel;
     static unsigned s_rvSeq = 0;
     const unsigned seq = ++s_rvSeq;
     g_rv.seq = seq;
@@ -1703,6 +1731,15 @@ void OpenRankViewLocked(const std::string& id)
         if (ok) { g_rv.prof = std::move(pr); g_rv.det = std::move(dt); }
         else { mod::Log("ranked_menu: player profile failed (%s)", err.c_str()); }
     }).detach();
+}
+
+// ランキング・プレイヤー一覧の、ページの位置（「2 / 13」）。1 ページに収まるときは、出さない
+void SetRankPageText(DialogInfo* p)
+{
+    if (g_subCount <= kRankPageRows) { return; }
+    char buf[32] = {};
+    std::snprintf(buf, sizeof(buf), "%d / %d", g_subSel / kRankPageRows + 1, (g_subCount + kRankPageRows - 1) / kRankPageRows);
+    p->subPage = buf;
 }
 
 void BuildRankViewSub(DialogInfo* p)
@@ -1819,7 +1856,7 @@ void BuildRankingSub(DialogInfo* p)
     char buf[64] = {};
     if (g_snap.haveDetail && g_snap.detail.hasRating) { std::snprintf(buf, sizeof(buf), Tr("Rating %d"), g_snap.detail.rating); add(p->subCard, 0, buf); p->rkcard.rating = buf; }
     if (mine < g_snap.leaders.size()) { std::snprintf(buf, sizeof(buf), "#%d", g_snap.leaders[mine].position); add(p->subCard, 3, buf); p->rkcard.pos = buf; }
-    const size_t kMax = 50;
+    const size_t kMax = kListMax;
     for (size_t i = 0; i < g_snap.leaders.size() && i < kMax; ++i)
     {
         const ranked::LeaderRow& r = g_snap.leaders[i];
@@ -1832,6 +1869,7 @@ void BuildRankingSub(DialogInfo* p)
     if (g_subSel >= g_subCount) { g_subSel = g_subCount - 1; }
     if (g_subSel < 0) { g_subSel = 0; }
     p->subSel = g_subSel;
+    SetRankPageText(p);
 }
 
 // プレイヤー一覧: カーソルのある人の詳細（よく使うキャラ・戦績）を、止まってから読む（サーバーからの読み取りだけ。1人 60 秒は、読み直さない）
@@ -1897,7 +1935,7 @@ void BuildPlayersSub(DialogInfo* p)
     char buf[64] = {};
     std::snprintf(buf, sizeof(buf), Tr("%d players"), static_cast<int>(g_snap.players.size()));
     add(p->subCard, 0, buf);   // 人数は、新しいカードには出さない（rkcard.pos は、空のまま）
-    const size_t kMax = 50;
+    const size_t kMax = kListMax;
     for (size_t i = 0; i < g_snap.players.size() && i < kMax; ++i)
     {
         const ranked::LeaderRow& r = g_snap.players[i];
@@ -1914,6 +1952,7 @@ void BuildPlayersSub(DialogInfo* p)
     if (g_subSel >= g_subCount) { g_subSel = g_subCount - 1; }
     if (g_subSel < 0) { g_subSel = 0; }
     p->subSel = g_subSel;
+    SetRankPageText(p);
     if (g_subSel >= 0 && g_subSel < static_cast<int>(g_snap.players.size()) && g_subSel < static_cast<int>(kMax))
     {
         // 右のカード: カーソルのある人。名前・称号・段位・状態は一覧から、キャラ・レート・戦績は、止まってから読んだもの
@@ -1992,6 +2031,12 @@ void BuildReplaySub(DialogInfo* p)
     auto modeOf = [](const std::string& m) { return std::string(netplay::i18n::Tr(m == "ranked" ? "Ranked" : m == "free" ? "Free" : "Custom")); };
     char buf[64] = {};
     const int n = static_cast<int>(g_rs.items.size());
+    auto titleOf = [](const ranked::TitleRef& ref) {
+        if (ref.id.empty()) { return std::string(); }          // 称号を送らない、前の版のサーバー
+        const std::string w = WithTitle(std::string(), ref);   // "[称号] " か、空
+        const size_t e = w.find(']');
+        return w.size() > 2 && w[0] == '[' && e != std::string::npos ? w.substr(1, e - 1) : std::string();
+    };
     if (g_rs.level == 0)
     {
         for (const ranked::ReplayMatch& m : g_rs.items)
@@ -1999,14 +2044,22 @@ void BuildReplaySub(DialogInfo* p)
             std::snprintf(buf, sizeof(buf), "%d - %d", m.hostWins(), m.guestWins());
             const int kind = m.role.empty() ? 0 : (m.winner == m.role ? 4 : m.winner.empty() ? 0 : 5);
             add(p->subRows, kind, m.host + " vs " + m.guest, whenOf(m.at) + "  " + modeOf(m.mode), buf);
+            DialogInfo::ProfLine& row = p->subRows.back();
+            row.p1 = m.host; row.p2 = m.guest;
+            row.t1 = titleOf(m.hostTitle); row.t2 = titleOf(m.guestTitle);
             if (kind == 4) { p->subRows.back().tag = Tr("Win"); } else if (kind == 5) { p->subRows.back().tag = Tr("Lose"); }
         }
         g_subCount = n;
         if (g_subSel >= g_subCount) { g_subSel = g_subCount - 1; }
         if (g_subSel < 0) { g_subSel = 0; }
         p->subSel = g_rs.filterFocus ? -1 : g_subSel;
-        std::snprintf(buf, sizeof(buf), "%d-%d / %d", g_rs.offset + 1, g_rs.offset + n, g_rs.total);
-        p->subPage = buf;
+        p->subReplayList = true;
+        {
+            const int page = (g_rs.shown + g_subSel) / kReplayPageRows, last = (std::max)(0, g_rs.total - 1) / kReplayPageRows;
+            std::snprintf(buf, sizeof(buf), "%d / %d", page + 1, last + 1);
+            p->subPage = buf;
+            p->subPrev = page > 0; p->subNext = page < last;
+        }
         const ranked::ReplayMatch& m = g_rs.items[static_cast<size_t>(g_subSel)];
         add(p->subCard, 2, m.host + " vs " + m.guest);
         add(p->subCard, 0, modeOf(m.mode), "", whenOf(m.at));
@@ -2044,12 +2097,17 @@ void BuildReplaySub(DialogInfo* p)
     {
         if (g_rs.matchSel >= n) { g_rs.matchSel = n - 1; }
         const ranked::ReplayMatch& m = g_rs.items[static_cast<size_t>(g_rs.matchSel)];
+        auto charText = [](const std::string& raw) {   // 表示の言語のキャラ名
+            const std::string k = CharKeyFromServerName(raw);
+            const int ci = k.empty() ? -1 : netplay::chara_art::FindByKey(k);
+            return ci >= 0 ? std::string(Tr(netplay::chara_art::Get(ci).name)) : raw.empty() ? std::string("?") : raw;
+        };
         for (const ranked::ReplayGame& g : m.games)
         {
             const std::string key = m.matchId + "/" + std::to_string(g.no);
             const auto sv = g_rs.saved.find(key);
             std::snprintf(buf, sizeof(buf), "%d  ", g.no);
-            add(p->subRows, m.role.empty() ? 0 : (g.winner == m.role ? 4 : 5), buf + (g.hostChar.empty() ? std::string("?") : g.hostChar) + " - " + (g.guestChar.empty() ? std::string("?") : g.guestChar), g.winner == "host" ? m.host : m.guest);
+            add(p->subRows, m.role.empty() ? 0 : (g.winner == m.role ? 4 : 5), buf + charText(g.hostChar) + " - " + charText(g.guestChar), g.winner == "host" || g.winner == "guest" ? std::string(Tr("Win")) + ": " + (g.winner == "host" ? m.host : m.guest) : std::string("-"));
             DialogInfo::ProfLine& row = p->subRows.back();
             row.b1 = g.replayId.empty() ? std::string("-") : (sv != g_rs.saved.end() ? sv->second : std::string(Tr("Save")));
             row.b1On = !g.replayId.empty() && sv == g_rs.saved.end();   // 保存済みは、押せない（灰色）
@@ -2092,10 +2150,9 @@ void BuildReplaySub(DialogInfo* p)
     }
 }
 // ---- 称号の切り替え（プロフィール画面）。左右で選び、決定で、サーバーへ保存する（g_mutex を持って呼ぶ）
-std::vector<std::string> TitleChoicesLocked()   // 先頭の "" = おまかせ
+std::vector<std::string> TitleChoicesLocked()   // 持っている称号（サーバーの順）。「おまかせ」は、選択肢に入れない
 {
     std::vector<std::string> v;
-    v.push_back(std::string());
     const auto cat = ranked::GetTitleCatalog();
     if (!cat) { return v; }
     for (const std::string& id : cat->order) { if (std::find(g_snap.me.titles.begin(), g_snap.me.titles.end(), id) != g_snap.me.titles.end()) { v.push_back(id); } }
@@ -2135,7 +2192,8 @@ void InitTitleEditLocked()
     g_titleInit = true;
     g_titleRow = 0; g_titleIdx = 0; g_titleParam = 0;
     const std::vector<std::string> ch = TitleChoicesLocked();
-    for (size_t i = 1; i < ch.size(); ++i) { if (ch[i] == g_snap.me.title.id) { g_titleIdx = static_cast<int>(i); } }
+    if (ch.empty()) { return; }
+    for (size_t i = 0; i < ch.size(); ++i) { if (ch[i] == g_snap.me.title.id) { g_titleIdx = static_cast<int>(i); } }
     const std::string kind = TitleParamKind(ch[static_cast<size_t>(g_titleIdx)]);
     const auto cat = ranked::GetTitleCatalog();
     if (kind == "char" && cat) { for (size_t i = 0; i < cat->charOrder.size(); ++i) { if (cat->charOrder[i] == g_snap.me.title.chr) { g_titleParam = static_cast<int>(i); } } }
@@ -2148,6 +2206,7 @@ void BuildTitleEdit(DialogInfo* p)
     if (!g_snap.haveMe || g_snap.phase != Phase::Ready || g_snap.me.titles.empty() || !ranked::GetTitleCatalog()) { return; }
     InitTitleEditLocked();
     const std::vector<std::string> ch = TitleChoicesLocked();
+    if (ch.empty()) { return; }   // 一覧に、持っている称号が 1 つも無い（一覧が古いなど）: 称号の行は出さない
     if (g_titleIdx >= static_cast<int>(ch.size())) { g_titleIdx = 0; g_titleParam = 0; }
     const ranked::TitleRef ref = TitleChosenRef(ch);
     const auto cat = ranked::GetTitleCatalog();
@@ -2159,11 +2218,13 @@ void BuildTitleEdit(DialogInfo* p)
         p->titleValue = ranked::CatalogTitleText(*cat, ref.id, netplay::i18n::IsTranslationActive(), ref.chr.empty() && TitleParamKind(ref.id) == "char" ? std::string() : ref.chr, ref.years,
             [](const std::string& t) { return netplay::debug_overlay::SettingsFontHasText(t); });
         if (p->titleValue.empty()) { p->titleValue = ref.id; }
+        else { netplay::title_plate::NoteText(p->titleValue, ranked::TitleImageId(*cat, ref, netplay::i18n::IsTranslationActive())); }
     }
     const std::string kind = TitleParamKind(ref.id);
-    p->titleHasParam = !kind.empty() && TitleParamCount(kind) > 0;
+    const bool hasParam = !kind.empty() && TitleParamCount(kind) > 0;
+    p->titleHasParam = false;   // キャラ・年数の行は、出さない（一覧の 2 段目で選ぶ。称号の行に、選んだ結果がそのまま出る）
     p->titleEditing = g_titleEditing;
-    if (p->titleHasParam)
+    if (hasParam)
     {
         p->titleParamLabel = Tr(kind == "char" ? "Character" : "Years");
         if (kind == "years") { p->titleParamValue = std::to_string(ref.years); }
@@ -2174,8 +2235,51 @@ void BuildTitleEdit(DialogInfo* p)
             p->titleParamValue = c == cat->chars.end() ? ref.chr : (ja && !c->second.first.empty() && netplay::debug_overlay::SettingsFontHasText(c->second.first) ? c->second.first : c->second.second);
         }
     }
-    p->titleFocus = g_panelFocusBack ? -1 : (g_titleRow > 0 && !p->titleHasParam ? 0 : g_titleRow);
+    p->titleFocus = g_panelFocusBack ? -1 : 0;
     if (!g_titleNote.empty() && NowMs() < g_titleNoteUntilMs) { p->titleNote = g_titleNote; }
+    if (g_titleEditing)
+    {
+        // 称号の一覧（決定で開く）。1 段目 = 持っている称号、2 段目 = その称号のキャラ・年数
+        const bool ja = netplay::i18n::IsTranslationActive();
+        const auto canShow = [](const std::string& t) { return netplay::debug_overlay::SettingsFontHasText(t); };
+        auto textOf = [&](const ranked::TitleRef& r) {
+            std::string t = ranked::CatalogTitleText(*cat, r.id, ja, r.chr, r.years, canShow);
+            if (t.empty()) { t = r.id; }
+            else { netplay::title_plate::NoteText(t, ranked::TitleImageId(*cat, r, ja)); }
+            return t;
+        };
+        p->titleListOpen = true;
+        if (g_titleRow == 0 || !hasParam)
+        {
+            p->titleListHead = Tr("Choose a title");
+            p->titleListSel = g_titleIdx;
+            for (size_t i = 0; i < ch.size(); ++i)
+            {
+                if (ch[i].empty()) { p->titleList.push_back(Tr("Auto")); continue; }
+                const std::string k = TitleParamKind(ch[i]);
+                if (k.empty()) { ranked::TitleRef r; r.id = ch[i]; p->titleList.push_back(textOf(r)); continue; }
+                // キャラ・年数を取る称号: いま付けているものは、そのまま。ほかは「〇〇」を入れた名前（次の段で選ぶ）
+                if (ch[i] == g_snap.me.title.id && (!g_snap.me.title.chr.empty() || g_snap.me.title.years > 0)) { p->titleList.push_back(textOf(g_snap.me.title)); continue; }
+                const auto it = cat->titles.find(ch[i]);
+                const std::string blank = canShow("\xE3\x80\x87\xE3\x80\x87") ? "\xE3\x80\x87\xE3\x80\x87" : "--";   // 〇〇
+                std::string name = it == cat->titles.end() ? ch[i] : ranked::FillParam((ja && !it->second.ja.empty() && canShow(it->second.ja)) ? it->second.ja : it->second.en, ja ? blank : std::string("..."));
+                { ranked::TitleRef g; g.id = ch[i]; netplay::title_plate::NoteText(name, ranked::TitleImageId(*cat, g, ja)); }   // 「〇〇」のプレート（サーバーにあれば）
+                p->titleList.push_back(name);
+            }
+        }
+        else
+        {
+            p->titleListHead = Tr(kind == "char" ? "Choose a character" : "Choose the years");
+            p->titleListSel = g_titleParam;
+            const int pc = TitleParamCount(kind);
+            for (int i = 0; i < pc; ++i)
+            {
+                ranked::TitleRef r; r.id = ref.id;
+                if (kind == "char") { r.chr = cat->charOrder[static_cast<size_t>(i)]; } else { r.years = i + 1; }
+                p->titleList.push_back(textOf(r));
+            }
+        }
+    }
 }
 
 void SaveTitleLocked()
@@ -2197,6 +2301,7 @@ void SaveTitleLocked()
         else
         {
             g_titleNote = netplay::i18n::Tr("Could not save the title");
+            if (!g_titleEditing) { g_titleInit = false; }   // 選んだ称号のままにせず、いま付いている称号の表示に戻す
             mod::Log("ranked_menu: title save failed (%s)", err.c_str());
         }
         g_titleNoteUntilMs = NowMs() + 3000;
@@ -2544,7 +2649,7 @@ void UpdateDialogLocked()
         return;
     }
     const bool finalCard = netplay::ranked_match::FinalOpen() && netplay::ranked_match::ResultHeld();
-    if (netplay::ranked_match::BetweenGames() || finalCard || (g_previewBetween != 0 && netplay::ranked_match::ResultHeld() && !netplay::ranked_match::PreviewReleased()))
+    if (netplay::ranked_match::BetweenGames() || finalCard || (g_previewBetween != 0 && g_previewTopRanks && !g_panelOpen) || (g_previewBetween != 0 && netplay::ranked_match::ResultHeld() && !netplay::ranked_match::PreviewReleased()))
     {
         // 1本ごとの確認: ゲームのリザルト画面の下に、1枚のカード（質問・2つのボタン・相手の状態・残り時間）
         DialogInfo b;
@@ -2587,17 +2692,25 @@ void UpdateDialogLocked()
         {
             // 段位（ランク・フリーとも）と、ランクのポイントの増減（この対戦の合計）
             const bool ranked = g_previewBetween != 0 ? pv != 7 : v.offer.mode == "ranked";
-            if (g_previewBetween != 0)
+            const ranked::SessionView& live = v;
+            const ranked::SessionView* file = PreviewSession();
+            const bool fileLost = file != nullptr && file->pointsDelta < 0;
+            if (file != nullptr) { b.rmOpp = file->offer.opponentName; if (fileLost) { std::swap(b.rmMine, b.rmTheirs); } }
+            if (g_previewBetween != 0 && file == nullptr)
             {
                 b.rmMeRank = "二段"; b.rmOppRank = "三段";
+                if (g_previewTopRanks) { b.rmMeRank = "皆伝"; b.rmOppRank = "極"; NoteRankImage(b.rmMeRank, 20); NoteRankImage(b.rmOppRank, 21); }
                 if (ranked) { b.rmPoints = "45pt"; const bool win = pv != 3; b.rmDelta = pv == 6 ? "+24" : win ? "+12" : "-9"; b.rmDeltaSign = win ? 1 : -1; }
             }
             else
             {
+                const ranked::SessionView& v = file != nullptr ? *file : live;
                 const bool known = v.myRankKnown || g_snap.haveMe;
                 const bool placement = v.myRankKnown ? v.myPlacement : (g_snap.haveMe && (g_snap.me.rank.placement || !g_snap.me.rank.hasRank));
                 if (known) { b.rmMeRank = placement ? netplay::i18n::Tr("Placement") : (v.myRankKnown ? v.myRankName : g_snap.me.rank.tierName); }
+                if (known && !placement) { NoteRankImage(b.rmMeRank, v.myRankKnown ? v.myTier : g_snap.me.rank.tier); }
                 b.rmOppRank = v.offer.opponentRank;
+                NoteRankImage(b.rmOppRank, v.offer.opponentTier);
                 if (ranked && known && !placement)
                 {
                     char pt[24] = {};
@@ -2615,7 +2728,7 @@ void UpdateDialogLocked()
         if (only == 5 || (only >= 1 && only <= 3))
         {
             // 次の1本は無い: 選べるのは「対戦をやめる」だけ。押すまで、この画面は残る（時間切れは無い）
-            if (pv == 6) { b.rmMine = 2; b.rmTheirs = 1; }
+            if (pv == 6) { const bool lost = PreviewSession() != nullptr && PreviewSession()->pointsDelta < 0; b.rmMine = lost ? 1 : 2; b.rmTheirs = lost ? 2 : 1; }
             if (pv == 7) { b.rmMine = 0; b.rmTheirs = 2; }
             b.title = only == 5 ? netplay::i18n::Tr("The connection to your opponent was lost")
                     : only == 2 ? netplay::i18n::Tr("Your opponent left the match")
@@ -2654,7 +2767,8 @@ void UpdateDialogLocked()
     case ranked::SessionPhase::Found:
         d.title = isRanked ? netplay::i18n::Tr("A ranked opponent was found. Join the match?")
                            : netplay::i18n::Tr("A free-match opponent was found. Join the match?");
-        d.detail = "VS " + WithTitle(v.offer.opponentName, v.offer.opponentTitle) + (v.offer.opponentRank.empty() ? std::string() : "  " + v.offer.opponentRank);
+        d.detail = "VS " + WithTitle(v.offer.opponentName, v.offer.opponentTitle);
+        d.detailRank = v.offer.opponentRank; NoteRankImage(d.detailRank, v.offer.opponentTier);
         d.buttons[0] = netplay::i18n::Tr("Join the match");
         d.buttons[1] = netplay::i18n::Tr("Cancel the match");
         d.buttonCount = 2;
@@ -2667,7 +2781,7 @@ void UpdateDialogLocked()
             // 成立の知らせ（SF6 と同じ）: 下の細い帯に「対戦相手が見つかりました！  Tab 確認する」。ゲームの操作は止めない
             d.banner = true;   // 細い帯は、urgent の描き方（暗い紫の帯＋数字）。ゲームの操作は止めない（下の g_inputBlocked）
             d.title = isRanked ? netplay::i18n::Tr("A ranked opponent was found!") : netplay::i18n::Tr("A free-match opponent was found!");
-            d.detail.clear();
+            d.detail.clear(); d.detailRank.clear();
             d.hint = netplay::i18n::Tr("Tab: Confirm");
         }
         if (g_autoAccept)   // 確認しない設定: 答えることは無いので、下の細い帯で知らせるだけ
@@ -2707,7 +2821,8 @@ void UpdateDialogLocked()
         d.banner = true;
         d.urgent = true;
         d.title = v.offer.mode == "ranked" ? netplay::i18n::Tr("A ranked opponent was found!") : netplay::i18n::Tr("A free-match opponent was found!");
-        d.detail = "VS " + WithTitle(v.offer.opponentName, v.offer.opponentTitle) + (v.offer.opponentRank.empty() ? std::string() : "  " + v.offer.opponentRank);
+        d.detail = "VS " + WithTitle(v.offer.opponentName, v.offer.opponentTitle);
+        d.detailRank = v.offer.opponentRank; NoteRankImage(d.detailRank, v.offer.opponentTier);
         has = true;
     }
     // RANKED ページを開いている間も、成立・承諾待ち・接続中は、ダイアログを、ページの上に重ねる。探している間と知らせは、ページの行で見せる
@@ -2735,7 +2850,9 @@ void UpdateDialogLocked()
             return;
         }
         d.title = netplay::i18n::Tr("A ranked opponent was found. Join the match?");
-        d.detail = "VS [Newcomer] aikatsu_note  Rank 1";
+        d.detail = "VS [Newcomer] aikatsu_note";
+        d.detailRank = "Rank 1";
+        if (g_previewTopRanks) { d.detailRank = "永遠"; NoteRankImage(d.detailRank, 22); }
         d.buttons[0] = netplay::i18n::Tr("Join the match");
         d.buttons[1] = netplay::i18n::Tr("Cancel the match");
         d.buttonCount = 2;
@@ -2873,6 +2990,44 @@ void CloseSessionLocked()
     g_inputBlocked = false;
 }
 
+// 上位の段位（皆伝・極・永遠）は、段位の名前を画像で出す。描画側が名前から引けるように、覚えさせる（画像が無ければ、文字のまま）
+void NoteRankImage(const std::string& rankName, int tier)
+{
+    if (tier < ranked::kFirstImageTier || rankName.empty()) { return; }
+    const auto cat = ranked::GetTitleCatalog();
+    netplay::title_plate::NoteRank(rankName, cat ? ranked::RankImageId(*cat, tier, netplay::i18n::IsTranslationActive()) : std::string());
+}
+
+// 結果のカードの見本を、サーバーからの知らせ（1行に1つの JSON。環境変数 EFZ_PREVIEW_SESSION_FILE）で作る。昇段・降段の表示の確認用
+const ranked::SessionView* PreviewSession()
+{
+    static bool s_read = false, s_ok = false;
+    static ranked::SessionView s_view;
+    if (!s_read)
+    {
+        s_read = true;
+        const char* path = g_previewBetween != 0 ? std::getenv("EFZ_PREVIEW_SESSION_FILE") : nullptr;
+        std::ifstream in;
+        if (path != nullptr) { in.open(path); }
+        if (path != nullptr && in)
+        {
+            ranked::Session s;
+            s.SetAbortOnStart(false);
+            s.OnConnecting();
+            s.OnConnected();
+            std::string line;
+            while (std::getline(in, line))
+            {
+                s.OnMessage(line, 0);
+                if (line.find("\"match.found\"") != std::string::npos) { s.Accept(); }
+            }
+            s_view = s.View(0);
+            s_ok = true;
+        }
+    }
+    return s_ok ? &s_view : nullptr;
+}
+
 std::string TierText(const ranked::RankInfo& r)
 {
     if (r.placement)
@@ -2887,10 +3042,34 @@ std::string TierText(const ranked::RankInfo& r)
     }
     char buf[96] = {};
     std::snprintf(buf, sizeof(buf), "%s %dpt", r.tierName.c_str(), r.points);
+    NoteRankImage(r.tierName, r.tier);
     return buf;
 }
 
 std::atomic<bool> g_quietBusy{false};
+
+// ランキング・プレイヤー一覧を、最後のページまで読む（サーバーは 1 ページ 50 人）。途中で失敗したら、読めたところまでを使う
+using FetchRowsFn = bool (*)(const std::string&, int, std::vector<ranked::LeaderRow>*, std::string*);
+bool FetchAllRows(FetchRowsFn fetch, const std::string& url, std::vector<ranked::LeaderRow>* out)
+{
+    constexpr size_t kServerPage = 50;
+    std::string err;
+    if (!fetch(url, 0, out, &err)) { return false; }
+    size_t got = out->size();
+    for (int page = 1; got == kServerPage && out->size() < kListMax; ++page)
+    {
+        std::vector<ranked::LeaderRow> more;
+        if (!fetch(url, page, &more, &err)) { break; }
+        got = more.size();
+        for (ranked::LeaderRow& r : more)
+        {
+            // 読んでいる間に順番が変わると、同じ人が 2 度出ることがある: 2 度目は捨てる
+            const bool dup = !r.id.empty() && std::any_of(out->begin(), out->end(), [&](const ranked::LeaderRow& o) { return o.id == r.id; });
+            if (!dup) { out->push_back(std::move(r)); }
+        }
+    }
+    return true;
+}
 
 void FetchWorker(unsigned generation, bool quiet)
 {
@@ -2933,14 +3112,31 @@ void FetchWorker(unsigned generation, bool quiet)
             g_configChecked = true;
         }
         { ranked::ChatCatalog cc; if (ranked::FetchChatPhrases(cfg.serverUrl, &cc)) { ranked::SetChatCatalog(std::move(cc)); } }   // 定型文の一覧（サーバー）
-        { ranked::TitleCatalog cat; if (ranked::FetchTitles(cfg.serverUrl, &cat)) { ranked::SetTitleCatalog(std::move(cat)); } }   // 称号の名前（サーバーの一覧）
+        {
+            ranked::TitleCatalog cat;
+            bool got = false;
+            // 試験用: EFZ_RANK_TEST_TITLES_FILE に、GET /titles の応答と同じ形のファイルを指すと、サーバーの代わりに、それを使う（画像つきの一覧を、サーバーなしで試す）
+            if (const char* testFile = std::getenv("EFZ_RANK_TEST_TITLES_FILE"); testFile != nullptr && testFile[0] != 0)
+            {
+                if (FILE* f = std::fopen(testFile, "rb"))
+                {
+                    std::string body; char buf[4096]; size_t n = 0;
+                    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0 && body.size() < 1024u * 1024u) { body.append(buf, n); }
+                    std::fclose(f);
+                    got = ranked::ParseTitleCatalog(body, &cat);
+                    mod::Log("ranked_menu: TEST titles file used (parsed=%d images=%u)", got ? 1 : 0, static_cast<unsigned>(cat.images.size()));
+                }
+            }
+            if (!got) { got = ranked::FetchTitles(cfg.serverUrl, &cat); }
+            if (got) { ranked::SetTitleCatalog(std::move(cat)); }   // 称号の名前と、プレート画像の ID（サーバーの一覧）
+        }
         // 自分の段位だけ取る（人数・ランキングは、この画面では見せない）
         if (next.registered)
         {
             next.haveMe = ranked::FetchMe(cfg.serverUrl, cfg.token, &next.me);
             next.haveDetail = ranked::FetchMyProfileDetail(cfg.serverUrl, cfg.token, &next.detail);
-            { std::string lerr; next.haveLeaders = ranked::FetchLeaderboard(cfg.serverUrl, 0, &next.leaders, &lerr); }
-            { std::string perr; next.havePlayers = ranked::FetchPlayers(cfg.serverUrl, 0, &next.players, &perr); }
+            next.haveLeaders = FetchAllRows(ranked::FetchLeaderboard, cfg.serverUrl, &next.leaders);
+            next.havePlayers = FetchAllRows(ranked::FetchPlayers, cfg.serverUrl, &next.players);
             next.haveReplays = ranked::FetchMyReplays(cfg.serverUrl, cfg.token, &next.replays);
         }
         next.phase = Phase::Ready;
@@ -3648,7 +3844,13 @@ bool HandlePanelKeysLocked()
     }
     if (g_multi == 4 && (g_panelTab == 3 || g_panelTab == 6) && g_rv.active && (eF4 || eNo || eMulti || eOk))
     {
-        g_rv = RankView();              // プロフィールから、ランキングの一覧へ
+        // プロフィールから、一覧へ。見ていた人の行（とそのページ）に戻る。見ている間に並びが変わっても、同じ人を探す
+        const std::string backId = g_rv.id;
+        const int backSel = g_rv.backSel;
+        g_rv = RankView();
+        g_subSel = backSel;
+        const std::vector<ranked::LeaderRow>& rows = g_panelTab == 3 ? g_snap.leaders : g_snap.players;
+        for (size_t i = 0; i < rows.size() && i < kListMax; ++i) { if (rows[i].id == backId) { g_subSel = static_cast<int>(i); break; } }
         g_panelFocusBack = false;
         return false;
     }
@@ -3694,7 +3896,7 @@ bool HandlePanelKeysLocked()
         const std::vector<std::string> ch = TitleChoicesLocked();
         const int n = static_cast<int>(ch.size());
         if (g_titleIdx >= n) { g_titleIdx = 0; g_titleParam = 0; }
-        const std::string kind = TitleParamKind(ch[static_cast<size_t>(g_titleIdx)]);
+        const std::string kind = n > 0 ? TitleParamKind(ch[static_cast<size_t>(g_titleIdx)]) : std::string();
         const int pc = TitleParamCount(kind);
         if (g_titleRow > 0 && pc <= 0) { g_titleRow = 0; }
         const bool okT = eOk && !g_titleSkipOk;   // プロフィールを開いた、そのときの決定は、数えない
@@ -3702,20 +3904,30 @@ bool HandlePanelKeysLocked()
         {
             // 見るだけ: 左右・上では、何も変わらない。決定で、変更モードに入る。下で「戻る」
             if (eDown) { g_panelFocusBack = true; }
-            else if (okT) { g_titleEditing = true; g_titleBackIdx = g_titleIdx; g_titleBackParam = g_titleParam; g_titleRow = 0; }
+            else if (okT && n > 0) { g_titleEditing = true; g_titleBackIdx = g_titleIdx; g_titleBackParam = g_titleParam; g_titleRow = 0; }
         }
         else if (eNo)
         {
-            g_titleIdx = g_titleBackIdx; g_titleParam = g_titleBackParam; g_titleRow = 0; g_titleEditing = false; noConsumed = true;   // やめる: 元に戻す
+            if (g_titleRow > 0) { g_titleRow = 0; noConsumed = true; }   // キャラ・年数の一覧から: 称号の一覧へ戻る
+            else { g_titleIdx = g_titleBackIdx; g_titleParam = g_titleBackParam; g_titleRow = 0; g_titleEditing = false; noConsumed = true; }   // やめる: 元に戻す
         }
-        else if (okT) { SaveTitleLocked(); g_titleEditing = false; }
-        else if (eUp) { if (g_titleRow > 0) { --g_titleRow; } }
-        else if (eDown) { if (g_titleRow == 0 && pc > 0) { g_titleRow = 1; } }
-        else if (eLeft || eRight)
+        else if (okT)
         {
-            const int d = eRight ? 1 : -1;
-            if (g_titleRow == 0) { g_titleIdx = (g_titleIdx + d + n) % n; g_titleParam = 0; }
-            else if (pc > 0) { g_titleParam = (g_titleParam + d + pc) % pc; }
+            // 一覧で決定: キャラ・年数を取る称号は、次の段（その一覧）へ。そうでなければ、保存して閉じる
+            if (g_titleRow == 0 && pc > 0) { g_titleRow = 1; }
+            else { SaveTitleLocked(); g_titleEditing = false; g_titleRow = 0; }
+        }
+        else if (eUp || eDown || eLeft || eRight)
+        {
+            // 上下で 1 つ、左右で 6 つ（ページ送り。端で止まる）
+            const int cnt = g_titleRow == 0 ? n : pc;
+            int& cur = g_titleRow == 0 ? g_titleIdx : g_titleParam;
+            const int before = cur;
+            if (eUp) { cur = (cur - 1 + cnt) % cnt; }
+            else if (eDown) { cur = (cur + 1) % cnt; }
+            else if (eLeft) { cur = (std::max)(0, cur - 6); }
+            else { cur = (std::min)(cnt - 1, cur + 6); }
+            if (g_titleRow == 0 && cur != before) { g_titleParam = 0; }
         }
     }
     else if (g_multi == 4 && g_panelTab == 4 && !g_panelFocusBack)
@@ -3732,17 +3944,19 @@ bool HandlePanelKeysLocked()
                 if (g_rs.filterSel == 0) { g_rs.mode = (g_rs.mode + 1) % 3; }
                 else if (g_rs.filterSel == 1) { g_rs.mine = !g_rs.mine; }
                 else { g_rs.video = !g_rs.video; }
-                g_rs.offset = 0; g_subSel = 0;
+                g_rs.offset = 0; g_rs.nextSel = -1; g_subSel = 0;
                 ReplaySearchLocked();
             }
         }
         else if (g_rs.level == 0)
         {
-            if (eUp) { if (g_subSel > 0) { --g_subSel; } else { g_rs.filterFocus = true; } }
-            else if (eDown) { if (g_subSel + 1 < g_subCount) { ++g_subSel; } else { g_panelFocusBack = true; } }
-            else if (eRight) { if (g_rs.offset + kReplayPage < g_rs.total) { g_rs.offset += kReplayPage; g_subSel = 0; ReplaySearchLocked(); } }
-            else if (eLeft) { if (g_rs.offset > 0) { g_rs.offset = std::max(0, g_rs.offset - kReplayPage); g_subSel = 0; ReplaySearchLocked(); } }
-            else if (eOk && !g_rs.items.empty() && g_subSel < static_cast<int>(g_rs.items.size())) { g_rs.matchSel = g_subSel; g_rs.level = 1; g_subSel = 0; g_rs.col = 0; }
+            // 上下は 1 行、左右は 1 ページ（同じ段のまま。最後のページで段が足りなければ、いちばん下）。読んである分の端では、続きを読む
+            const int row = g_rs.shown + g_subSel, lastPage = (std::max)(0, g_rs.total - 1) / kReplayPageRows;
+            if (eUp) { if (row > 0) { ReplayGoLocked(row - 1); } else { g_rs.filterFocus = true; } }
+            else if (eDown) { if (row + 1 < g_rs.total) { ReplayGoLocked(row + 1); } else { g_panelFocusBack = true; } }
+            else if (eRight) { if (row / kReplayPageRows < lastPage) { ReplayGoLocked((std::min)(row + kReplayPageRows, g_rs.total - 1)); } }
+            else if (eLeft) { if (row >= kReplayPageRows) { ReplayGoLocked(row - kReplayPageRows); } }
+            else if (eOk && !g_rs.busy && !g_rs.items.empty() && g_subSel < static_cast<int>(g_rs.items.size())) { g_rs.matchSel = g_subSel; g_rs.level = 1; g_subSel = 0; g_rs.col = 0; }
         }
         else
         {
@@ -3758,8 +3972,15 @@ bool HandlePanelKeysLocked()
         // ランキング・リプレイ: 上下で行を選ぶ。一番下で下へ行くと、「戻る」へ
         if (eUp) { if (g_subSel > 0) { --g_subSel; } }
         else if (eDown) { if (g_subSel + 1 < g_subCount) { ++g_subSel; } else { g_panelFocusBack = true; } }
-        else if (eOk && g_panelTab == 3 && !g_rv.active && g_subSel >= 0 && g_subSel < static_cast<int>(g_snap.leaders.size()) && g_subSel < 50) { OpenRankViewLocked(g_snap.leaders[static_cast<size_t>(g_subSel)].id); }
-        else if (eOk && g_panelTab == 6 && !g_rv.active && g_subSel >= 0 && g_subSel < static_cast<int>(g_snap.players.size()) && g_subSel < 50) { OpenRankViewLocked(g_snap.players[static_cast<size_t>(g_subSel)].id); }
+        else if (!g_rv.active && (g_panelTab == 3 || g_panelTab == 6) && (eLeft || eRight))
+        {
+            // 左右でページ送り（同じ段のまま。最後のページで段が足りなければ、いちばん下）。端のページでは、動かない
+            const int page = g_subSel / kRankPageRows, last = (std::max)(0, g_subCount - 1) / kRankPageRows;
+            if (eRight && page < last) { g_subSel = (std::min)(g_subSel + kRankPageRows, g_subCount - 1); }
+            else if (eLeft && page > 0) { g_subSel -= kRankPageRows; }
+        }
+        else if (eOk && g_panelTab == 3 && !g_rv.active && g_subSel >= 0 && g_subSel < static_cast<int>(g_snap.leaders.size())) { OpenRankViewLocked(g_snap.leaders[static_cast<size_t>(g_subSel)].id); }
+        else if (eOk && g_panelTab == 6 && !g_rv.active && g_subSel >= 0 && g_subSel < static_cast<int>(g_snap.players.size())) { OpenRankViewLocked(g_snap.players[static_cast<size_t>(g_subSel)].id); }
         g_panelFocusTabs = false;
     }
     else if (g_panelFocusTabs)

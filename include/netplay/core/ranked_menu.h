@@ -25,6 +25,10 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
 
 // In-game dialog (drawn over any screen while a ranked search / match offer is in progress and the RANKED page is closed).
 // Keys: F2 = accept the match (only while the game window is in the foreground).
+// Ranking / Players: rows per page. Left / right turns the page, and the drawing shows the page that holds the cursor, so both sides use this number.
+inline constexpr int kRankPageRows = 6;
+inline constexpr int kReplayPageRows = 5;   // the replay list (its rows show both players)
+
 struct DialogInfo
 {
     std::string title;     // main message
@@ -39,6 +43,7 @@ struct DialogInfo
     bool rematch = false;
     std::string rmMe, rmOpp;         // names (mine / the opponent's)
     int rmNeed = 2, rmLeftMs = 0, rmLimitMs = 20000;
+    std::string detailRank;                  // shown after detail: the opponent's rank name (as an image when there is one)
     std::string rmMeRank, rmOppRank;         // rank names (both modes); empty = not known
     std::string rmPoints, rmDelta;           // ranked only: "45pt", "+12"
     int rmDeltaSign = 0;   // wins that decide the match, time left to answer
@@ -100,7 +105,7 @@ struct DialogInfo
     bool titleBtnFocus = false;   // cursor is on that button
     std::string charBtn;          // multi menu on a battle screen: label of the "back to character select" button (empty = hidden)
     bool charBtnFocus = false;
-    struct ProfLine { int kind = 0; std::string left, mid, right, b1, b2; bool b1On = true, b2On = true; std::string tag; };   // tag: a small label next to the right text (the Win / Lose chip of a replay row)   // kind: 0 normal / 1 heading / 2 name / 3 gold / 4 win / 5 lose / 6 spacer
+    struct ProfLine { int kind = 0; std::string left, mid, right, b1, b2; bool b1On = true, b2On = true; std::string tag; std::string p1, p2, t1, t2; };   // p1 / p2, t1 / t2: a replay list row's two players and their titles   // tag: a small label next to the right text (the Win / Lose chip of a replay row)   // kind: 0 normal / 1 heading / 2 name / 3 gold / 4 win / 5 lose / 6 spacer
     std::vector<ProfLine> profLines;
     // Player profile screen (opened from the Multi Menu): the data of the SF6-style "fighter profile" panel. valid = false: the old line list is drawn instead (loading / error)
     struct ProfileCard
@@ -144,9 +149,17 @@ struct DialogInfo
     bool titleEditing = false;   // the title row is in edit mode (left/right choose; Enter saves, Esc cancels). Not editing: the row only shows the title, and no key changes it
     int titleFocus = -1;
     std::string titleLabel, titleValue, titleParamLabel, titleParamValue, titleNote;
+    // The title list (opened with Enter on the title row): the names to choose from (drawn as plates when their image is ready), the cursor, and the heading.
+    // Second step for a title that takes a character / years: the same list, with one entry per character / year.
+    bool titleListOpen = false;
+    std::vector<std::string> titleList;
+    int titleListSel = 0;
+    std::string titleListHead;
     std::string subFilter[3];   // Replays: the filter chips (mode / mine / video)
     int subCol = 0;             // Replays, game rows: the button with the cursor (0 = save, 1 = video)
     int subFilterSel = -1;      // chip with the cursor, -1 = none
+    bool subReplayList = false;   // the replay list itself (not one match's games): tall rows, shown page by page
+    bool subPrev = false, subNext = false;   // the replay list has a page before / after this one
     std::string subPage;        // e.g. "1-20 / 57"
     std::string subNote;      // short result line under the card (e.g. replays saved)
     bool subReplay = false;   // true: Replays (list on the left, detail card on the right); false: Ranking (my card on the left, list on the right)

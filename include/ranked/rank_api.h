@@ -120,6 +120,7 @@ struct ReplayMatch
 {
     std::string matchId, mode, host, guest, role, winner;   // mode: ranked / free / custom; role: host / guest / "" (not mine)
     long long at = 0;
+    TitleRef hostTitle, guestTitle;   // empty id = the server did not send it
     std::vector<ReplayGame> games;
     int hostWins() const { int n = 0; for (const ReplayGame& g : games) { if (g.winner == "host") { ++n; } } return n; }
     int guestWins() const { int n = 0; for (const ReplayGame& g : games) { if (g.winner == "guest") { ++n; } } return n; }

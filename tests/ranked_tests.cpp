@@ -116,11 +116,69 @@ static void TestLeaderboardAndProfile()
         CHECK(CatalogTitleText(cat, "unknown_id", true, "", 0, yes).empty());
         CHECK(!ParseTitleCatalog("{\"titles\":[]}", &cat) && !ParseTitleCatalog("not json", &cat));
         CHECK(FillParam("%s love", "Mai") == "Mai love" && FillParam("no param", "x") == "no param");
+        {
+            // Plate images: file ids per language and per parameter, the address template, and the fallbacks.
+            CHECK(cat.images.empty() && cat.imageUrl.empty());   // the catalog above has no images: same as before
+            const char* img = "{\"version\":\"v2\",\"imageUrl\":\"https://drive.usercontent.google.com/download?id={fileId}&export=download&confirm=t\",\"titles\":["
+                "{\"id\":\"dan1\",\"param\":null,\"name\":{\"ja\":\"a\",\"en\":\"1st Dan\"},\"image\":{\"ja\":\"1AAAAAAAAAAAAAAAAAAAA-_ja\",\"en\":\"1AAAAAAAAAAAAAAAAAAAA-_en\"}},"
+                "{\"id\":\"dan5\",\"param\":null,\"name\":{\"ja\":\"b\",\"en\":\"5th Dan\"},\"image\":{\"ja\":\"1BBBBBBBBBBBBBBBBBBBBBBBB\"}},"
+                "{\"id\":\"rookie\",\"param\":null,\"name\":{\"ja\":\"c\",\"en\":\"Rookie\"},\"image\":{\"ja\":\"../evil\"}},"
+                "{\"id\":\"char_love\",\"param\":\"char\",\"name\":{\"ja\":\"%slove\",\"en\":\"%s love\"},\"images\":{\"ja\":{\"Akane\":\"1CCCCCCCCCCCCCCCCCCCCCCCC\"},\"en\":{\"Akane\":\"1DDDDDDDDDDDDDDDDDDDDDDDD\"}}},"
+                "{\"id\":\"years_warrior\",\"param\":\"years\",\"name\":{\"ja\":\"%s\",\"en\":\"%s\"},\"images\":{\"ja\":{\"12\":\"1EEEEEEEEEEEEEEEEEEEEEEEE\"}}}]}";
+            TitleCatalog ic;
+            CHECK(ParseTitleCatalog(img, &ic) && ic.images.size() == 4 && !ic.imageUrl.empty());
+            TitleRef r; r.id = "dan1";
+            CHECK(TitleImageId(ic, r, true) == "1AAAAAAAAAAAAAAAAAAAA-_ja" && TitleImageId(ic, r, false) == "1AAAAAAAAAAAAAAAAAAAA-_en");
+            r.id = "dan5"; CHECK(TitleImageId(ic, r, false) == "1BBBBBBBBBBBBBBBBBBBBBBBB");            // no English plate: the Japanese one
+            r.id = "rookie"; CHECK(TitleImageId(ic, r, true).empty());                                    // an id that is not a file id is dropped
+            r.id = "char_love"; r.chr = "Akane";
+            CHECK(TitleImageId(ic, r, true) == "1CCCCCCCCCCCCCCCCCCCCCCCC" && TitleImageId(ic, r, false) == "1DDDDDDDDDDDDDDDDDDDDDDDD");
+            r.chr = "Mai"; CHECK(TitleImageId(ic, r, true).empty());
+            r.chr.clear(); CHECK(TitleImageId(ic, r, true).empty());                                     // no character chosen and no image of its own: text
+            ic.images["char_love"].ja = "1GGGGGGGGGGGGGGGGGGGGGGGG";
+            CHECK(TitleImageId(ic, r, true) == "1GGGGGGGGGGGGGGGGGGGGGGGG" && TitleImageId(ic, r, false) == "1GGGGGGGGGGGGGGGGGGGGGGGG");   // the title's own plate ("__ love")
+            r.chr = "Akane"; CHECK(TitleImageId(ic, r, true) == "1CCCCCCCCCCCCCCCCCCCCCCCC");
+            r.chr = "Mai";
+            r = TitleRef(); r.id = "years_warrior"; r.years = 12;
+            CHECK(TitleImageId(ic, r, false) == "1EEEEEEEEEEEEEEEEEEEEEEEE");
+            r.years = 3; CHECK(TitleImageId(ic, r, true).empty());
+            CHECK(TitleImageAddress(ic, "1BBBBBBBBBBBBBBBBBBBBBBBB") == "https://drive.usercontent.google.com/download?id=1BBBBBBBBBBBBBBBBBBBBBBBB&export=download&confirm=t");
+            CHECK(TitleImageAddress(ic, "a b").empty());
+            CHECK(TitleCharOk("Nayuki (Awake)") && TitleCharOk("Nayuki (Sleepy)") && TitleCharOk("Akane") && TitleCharOk(""));
+            CHECK(!TitleCharOk("a\"b") && !TitleCharOk("a\\b") && !TitleCharOk("a\nb") && !TitleCharOk(std::string(65, 'a')));
+            CHECK(!ImageUrlOk("https://example.com/download?id={fileId}") && !ImageUrlOk("https://drive.usercontent.google.com/download?id=x"));
+            // An address on another host: all images are ignored, the names still work.
+            std::string other = img; other.replace(other.find("drive.usercontent.google.com"), 28, "evil.example.com/drive.user.x");
+            TitleCatalog oc;
+            CHECK(ParseTitleCatalog(other, &oc) && oc.images.empty() && oc.imageUrl.empty() && oc.titles.size() == 5);
+        }
     }
     CHECK(std::string(TitleEnglish("dan1")) == "1st Dan" && std::string(TitleEnglish("zzz")).empty());
     CHECK(ParseLeaderboard("[]", &rows) && rows.empty());
     CHECK(!ParseLeaderboard("{}", &rows));
     CHECK(!ParseLeaderboard("[1]", &rows));
+
+    {
+        // Images of the ranks themselves: only above 10 dan, the ja image stands in for a missing language, bad ids are dropped, no ranks = text
+        const std::string head = "{\"titles\":[{\"id\":\"a\",\"name\":{\"ja\":\"a\",\"en\":\"a\"}}],";
+        const std::string ranks = "\"ranks\":[{\"tier\":19,\"image\":{\"ja\":\"id_of_tier_19\"}},{\"tier\":20,\"image\":{\"ja\":\"id_of_tier_20\"}},{\"tier\":21,\"image\":{\"ja\":\"id_of_tier_21\",\"en\":\"id_of_tier_21e\"}},{\"tier\":22,\"image\":{\"ja\":\"../bad\"}},{\"tier\":\"x\"},5]";
+        const std::string url = ",\"imageUrl\":\"https://drive.usercontent.google.com/download?id={fileId}\"";
+        TitleCatalog rc;
+        CHECK(ParseTitleCatalog(head + ranks + url + "}", &rc));
+        CHECK(RankImageId(rc, 20, true) == "id_of_tier_20" && RankImageId(rc, 20, false) == "id_of_tier_20");
+        CHECK(RankImageId(rc, 21, true) == "id_of_tier_21" && RankImageId(rc, 21, false) == "id_of_tier_21e");
+        CHECK(RankImageId(rc, 19, true).empty() && RankImageId(rc, 22, true).empty() && RankImageId(rc, -1, true).empty());
+        TitleCatalog none, noUrl;
+        CHECK(ParseTitleCatalog(head + "\"x\":1" + url + "}", &none) && RankImageId(none, 20, true).empty());
+        CHECK(ParseTitleCatalog(head + ranks + "}", &noUrl) && RankImageId(noUrl, 20, true).empty());
+    }
+    {
+        // Replay list: both players' titles (optional: older servers do not send them, and a deleted player has null)
+        ReplaySearch rs;
+        CHECK(ParseReplaySearch("{\"total\":2,\"items\":[{\"matchId\":\"m1\",\"host\":\"a\",\"guest\":\"b\",\"hostTitle\":{\"title\":\"veteran_char\",\"titleChar\":\"Mai\",\"titleYears\":null},\"guestTitle\":null,\"games\":[{\"gameNo\":1,\"winner\":\"host\"}]},"
+            "{\"matchId\":\"m2\",\"host\":\"a\",\"guest\":\"b\",\"games\":[{\"gameNo\":1,\"winner\":\"guest\"}]}]}", &rs) && rs.items.size() == 2 && rs.total == 2);
+        CHECK(rs.items[0].hostTitle.id == "veteran_char" && rs.items[0].hostTitle.chr == "Mai" && rs.items[0].guestTitle.id.empty() && rs.items[1].hostTitle.id.empty());
+    }
 
     Profile p;
     CHECK(ParseProfile("{\"id\":\"x\",\"name\":\"me\",\"placement\":false,\"placementGamesLeft\":0,\"rank\":{\"tier\":3,\"name\":\"1\xE7\xB4\x9A\",\"points\":10},\"games\":9,\"free\":{\"games\":1,\"wins\":0}}", &p));
@@ -469,7 +527,10 @@ static void TestSessionStage4()
     // 遊んでいる最中に、ほかの接続（ランチャーなど）に 4001 で切られても、試合は止めない。ほかの理由の切断は、止める
     {
         Session k; k.SetAbortOnStart(false); k.OnConnecting(); k.OnConnected(); k.Search("free", 0); k.TakeOutbox();
+        k.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m8\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Y\",\"rank\":\"top\",\"rankTier\":22}}", 0);
+        CHECK(k.View(0).offer.opponentTier == 22);
         k.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m9\",\"role\":\"host\",\"mode\":\"free\",\"opponent\":{\"name\":\"Z\"}}", 0);
+        CHECK(k.View(0).offer.opponentTier == -1);
         k.Accept(); k.TakeOutbox();
         k.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m9\",\"role\":\"host\",\"mode\":\"free\",\"relayKey\":\"k\"}", 0);
         k.OnClosed(4001, "");
@@ -833,6 +894,7 @@ void TestSessionPoints()
     s.OnMessage(g1, 0);
     s.OnMessage(g1, 0);   // 同じ知らせが2回: 足すのは1回
     SessionView v = s.View(0);
+    CHECK(v.myTier == 12 && v.offer.opponentTier == -1);   // rankTier is optional (older servers)
     CHECK(v.myRankKnown && !v.myPlacement && v.myRankName == "2dan" && v.myPoints == 57 && v.pointsDeltaKnown && v.pointsDelta == 12 && v.offer.opponentRank == "3dan");
     {
         // 新しい称号（サーバーは1度しか知らせない）: ためておいて、取り出すと空になる。同じ id は1つにまとめる

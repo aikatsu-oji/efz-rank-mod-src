@@ -14,6 +14,7 @@
 #include "netplay/core/ranked_menu.h"
 #include "netplay/core/video_player.h"
 #include "netplay/core/chara_art.h"
+#include "netplay/core/title_plate.h"
 #include "netplay/hooks/menu_query.h"
 #include "netplay_resource_ids.h"
 #include "logger.h"
@@ -1145,6 +1146,132 @@ namespace
 {
 IDirect3DDevice9* g_videoDevice = nullptr;   // Render が、描く直前に入れる（動画・キャラ画像のテクスチャ用）
 
+// ---- 称号のプレート画像（480x96）。称号の文字から画像を引き、描ける状態なら、文字の代わりに描く。まだ無ければ false（呼ぶ側は文字で出す）
+void* PlateTex(const std::string& titleText)
+{
+    if (titleText.empty() || g_videoDevice == nullptr) { return nullptr; }
+    const std::string id = netplay::title_plate::IdForText(titleText);
+    if (id.empty()) { return nullptr; }
+    int w = 0, h = 0;
+    return netplay::title_plate::Get(g_videoDevice, id, &w, &h);
+}
+constexpr float kPlateAspect = 5.0f;   // 幅 / 高さ
+// 高さ h で、(x, y) を左上にして描く。maxW を超えるときは、縦横比を保って縮め、上下の中央に寄せる。描いた幅を返す（描けないときは 0）
+float DrawPlate(ImDrawList* dl, const std::string& titleText, float x, float y, float h, float maxW = 0.0f)
+{
+    void* tex = PlateTex(titleText);
+    if (tex == nullptr || h <= 1.0f) { return 0.0f; }
+    float w = h * kPlateAspect, hh = h;
+    if (maxW > 0.0f && w > maxW) { w = maxW; hh = w / kPlateAspect; }
+    const float yy = y + (h - hh) * 0.5f;
+    dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(tex)), ImVec2(x, yy), ImVec2(x + w, yy + hh));
+    return w;
+}
+// 「(前置き)[称号] 名前」の形の文字を分ける。称号のプレートが描けるときだけ true
+bool SplitTitled(const std::string& s, std::string* pre, std::string* title, std::string* rest)
+{
+    const size_t a = s.find('[');
+    if (a == std::string::npos || a > 8) { return false; }
+    const size_t e = s.find("] ", a);
+    if (e == std::string::npos || e <= a + 1) { return false; }
+    const std::string t = s.substr(a + 1, e - a - 1);
+    if (PlateTex(t) == nullptr) { return false; }
+    *pre = s.substr(0, a); *title = t; *rest = s.substr(e + 2);
+    return true;
+}
+constexpr float kPlateLineK = 1.45f;   // 文字の大きさに対する、行の中のプレートの高さ
+float TitledWidth(ImFont* font, float size, const std::string& s)
+{
+    std::string pre, title, rest;
+    if (!SplitTitled(s, &pre, &title, &rest)) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.c_str()).x; }
+    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, pre.c_str()).x + size * kPlateLineK * kPlateAspect + size * 0.35f + font->CalcTextSizeA(size, FLT_MAX, 0.0f, rest.c_str()).x;
+}
+// 幅が maxW に収まる文字の大きさ（プレート込み）
+float TitledFit(ImFont* font, float size, const std::string& s, float maxW)
+{
+    const float w = TitledWidth(font, size, s);
+    return (w > maxW && w > 0.0f) ? size * (maxW / w) : size;
+}
+void TitledText(ImDrawList* dl, ImFont* font, float size, const ImVec2& pos, ImU32 col, const std::string& s)
+{
+    std::string pre, title, rest;
+    if (!SplitTitled(s, &pre, &title, &rest)) { dl->AddText(font, size, pos, col, s.c_str()); return; }
+    float x = pos.x;
+    if (!pre.empty()) { dl->AddText(font, size, ImVec2(x, pos.y), col, pre.c_str()); x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, pre.c_str()).x; }
+    const float ph = size * kPlateLineK;
+    x += DrawPlate(dl, title, x, pos.y - (ph - size) * 0.5f, ph) + size * 0.35f;
+    dl->AddText(font, size, ImVec2(x, pos.y), col, rest.c_str());
+}
+
+// ---- 段位の文字（「皆伝 75pt」「皆伝」など）。上位の段位は、段位の名前だけを画像（2:1）に替えて、ポイントは文字で続ける。
+// 画像が無い段位・取れていない間は、いままでどおり文字。幅と大きさは、どちらでも同じ関数で測る
+constexpr float kRankAspect = 2.0f;
+constexpr float kRankLineK = 1.5f;   // 文字の大きさに対する、画像の高さ
+void* RankTex(const std::string& s, std::string* rest, float drawH = 0.0f)
+{
+    if (s.empty() || g_videoDevice == nullptr) { return nullptr; }
+    size_t end = s.size();
+    for (;;)
+    {
+        // 名前は、行の先頭から、どこかの空白（または行の終わり）まで。長いほうから当てる
+        const std::string id = netplay::title_plate::IdForRank(s.substr(0, end));
+        if (!id.empty())
+        {
+            int w = 0, h = 0;
+            void* tex = netplay::title_plate::Get(g_videoDevice, id, &w, &h, drawH);
+            if (tex != nullptr && rest != nullptr) { *rest = end < s.size() ? s.substr(end + 1) : std::string(); }
+            return tex;
+        }
+        if (end == 0) { return nullptr; }
+        end = s.rfind(' ', end - 1);
+        if (end == std::string::npos) { return nullptr; }
+    }
+}
+float RankWidth(ImFont* font, float size, const std::string& s)
+{
+    std::string rest;
+    if (RankTex(s, &rest) == nullptr) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.c_str()).x; }
+    const float w = size * kRankLineK * kRankAspect;
+    return rest.empty() ? w : w + size * 0.25f + font->CalcTextSizeA(size, FLT_MAX, 0.0f, rest.c_str()).x;
+}
+float RankFit(ImFont* font, float size, const std::string& s, float maxW)
+{
+    const float w = RankWidth(font, size, s);
+    return (w > maxW && w > 0.0f) ? size * (maxW / w) : size;
+}
+// 段位の行の高さ（画像なら、文字より高い）
+float RankHeight(float size, const std::string& s) { return RankTex(s, nullptr) != nullptr ? size * kRankLineK : size; }
+// pos は、文字だったときの左上。画像は、文字の上下の中央に合わせる。shadow が 0 でなければ、文字に影を付ける
+void RankText(ImDrawList* dl, ImFont* font, float size, const ImVec2& pos, ImU32 col, const std::string& s, ImU32 shadow = 0)
+{
+    auto put = [&](float x, const std::string& t) {
+        if (t.empty()) { return; }
+        if (shadow != 0) { dl->AddText(font, size, ImVec2(x + 1.5f, pos.y + 1.5f), shadow, t.c_str()); }
+        dl->AddText(font, size, ImVec2(x, pos.y), col, t.c_str());
+    };
+    std::string rest;
+    void* tex = RankTex(s, &rest, size * kRankLineK);
+    if (tex == nullptr) { put(pos.x, s); return; }
+    const float h = size * kRankLineK, w = h * kRankAspect, y = pos.y + (size - h) * 0.5f;
+    dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(tex)), ImVec2(pos.x, y), ImVec2(pos.x + w, y + h), ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, (col >> IM_COL32_A_SHIFT) & 0xFF));
+    put(pos.x + w + size * 0.25f, rest);
+}
+// 成立の知らせの「VS [称号] 名前  段位」
+float VersusWidth(ImFont* font, float size, const std::string& detail, const std::string& rank)
+{
+    return TitledWidth(font, size, detail) + (rank.empty() ? 0.0f : size * 0.6f + RankWidth(font, size, rank));
+}
+float VersusFit(ImFont* font, float size, const std::string& detail, const std::string& rank, float maxW)
+{
+    const float w = VersusWidth(font, size, detail, rank);
+    return (w > maxW && w > 0.0f) ? size * (maxW / w) : size;
+}
+void VersusText(ImDrawList* dl, ImFont* font, float size, const ImVec2& pos, ImU32 col, const std::string& detail, const std::string& rank)
+{
+    TitledText(dl, font, size, pos, col, detail);
+    if (!rank.empty()) { RankText(dl, font, size, ImVec2(pos.x + TitledWidth(font, size, detail) + size * 0.6f, pos.y), col, rank); }
+}
+
 // 読み込み中・未選択のキャラの場所に出す、頭と肩の影（「?」や空白の代わり）
 void DrawSilhouette(ImDrawList* dl, const ImVec2& a, const ImVec2& b, ImU32 col)
 {
@@ -1601,18 +1728,27 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             }
             if (!info.subPage.empty())
             {
-                const float ps = base * 0.8f;
-                dl->AddText(font, ps, ImVec2(W - mx - textW(ps, info.subPage), cy0 + (ch - ps) * 0.5f), IM_COL32(170, 190, 225, 255), info.subPage.c_str());
+                // ◀ 2 / 13 ▶（端のページでは、その側の印を薄く）
+                const float ps = base * 0.8f, ah = ps * 0.36f, pcy = cy0 + ch * 0.5f;
+                const float px1 = W - mx - ah * 1.4f, px0 = px1 - 8.0f - textW(ps, info.subPage);
+                const ImU32 on = IM_COL32(255, 220, 120, 255), off = IM_COL32(80, 100, 145, 255);
+                dl->AddText(font, ps, ImVec2(px0, cy0 + (ch - ps) * 0.5f), white, info.subPage.c_str());
+                dl->AddTriangleFilled(ImVec2(px0 - 8.0f - ah * 1.4f, pcy), ImVec2(px0 - 8.0f, pcy - ah), ImVec2(px0 - 8.0f, pcy + ah), info.subPrev ? on : off);
+                dl->AddTriangleFilled(ImVec2(px1 + ah * 1.4f, pcy), ImVec2(px1, pcy - ah), ImVec2(px1, pcy + ah), info.subNext ? on : off);
             }
         }
-        const float rowH = H * 0.078f, gap = H * 0.010f, skew = rowH * 0.22f;
+        // ランキング・プレイヤー一覧・リプレイの一覧は、称号のプレートが読めるように、行を高くして、1 ページずつ見せる
+        const bool paged = info.subRank || info.subReplayList;
+        const int pageRows = info.subReplayList ? netplay::ranked_menu::kReplayPageRows : netplay::ranked_menu::kRankPageRows;
+        const float gap = H * 0.010f, rowH = paged ? (bottom - top + gap) / static_cast<float>(pageRows) - gap : H * 0.078f, skew = H * 0.078f * 0.22f;
         const bool wideList = info.subReplay || info.subPlayers;   // リプレイ・プレイヤー一覧: 左に一覧、右にカード
         const float listL = wideList ? mx : W * 0.40f, listR = wideList ? (info.subPlayers ? W * 0.60f : W * 0.655f) : W - mx;
         const float cardL = wideList ? (info.subPlayers ? W * 0.625f : W * 0.685f) : mx, cardR = wideList ? W - mx * 0.6f : W * 0.36f;
         const int total = static_cast<int>(info.subRows.size());
-        const int vis = std::max(1, static_cast<int>((bottom - top + gap) / (rowH + gap)));
+        const int vis = paged ? pageRows : std::max(1, static_cast<int>((bottom - top + gap) / (rowH + gap)));
         int first = 0;
-        if (total > vis) { first = std::max(0, std::min(info.subSel - vis / 2, total - vis)); }
+        if (paged) { first = std::max(0, info.subSel) / pageRows * pageRows; }
+        else if (total > vis) { first = std::max(0, std::min(info.subSel - vis / 2, total - vis)); }
         const ImU32 gold = IM_COL32(255, 220, 120, 255);
         for (int k = 0; k < vis && first + k < total; ++k)
         {
@@ -1635,6 +1771,32 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 // 試合の一覧: 左に勝敗の色の帯、上の段に対戦者、下の段に日時とモード、右に大きなスコア（と、勝ち／負け）
                 const ImU32 barC = L.kind == 4 ? IM_COL32(70, 150, 255, 255) : L.kind == 5 ? IM_COL32(235, 90, 90, 255) : IM_COL32(120, 135, 170, 255);
                 dl->AddQuadFilled(ImVec2(listL + skew, y), ImVec2(listL + skew + 6.0f, y), ImVec2(listL + 6.0f, y + rowH), ImVec2(listL, y + rowH), barC);
+                if (info.subReplayList)
+                {
+                    // 左にホスト、右にゲスト（それぞれ名前と称号のプレート）、真ん中に勝ち／負けとスコア、左上に日時とモード
+                    const float midX = (listL + listR) * 0.5f, half = (listR - listL) * 0.095f;
+                    const float dateS = base * 0.56f, nameS = base * 0.80f;
+                    const float sz = fit(base * 1.35f, L.right, half * 2.0f - 8.0f);
+                    const float sy = L.tag.empty() ? y + (rowH - sz) * 0.5f : y + rowH - sz - 5.0f;
+                    dl->AddText(font, sz, ImVec2(midX - textW(sz, L.right) * 0.5f, sy), resC, L.right.c_str());
+                    if (!L.tag.empty()) { const float ts = base * 0.68f; dl->AddText(font, ts, ImVec2(midX - textW(ts, L.tag) * 0.5f, y + 4.0f), resC, L.tag.c_str()); }
+                    dl->AddText(font, dateS, ImVec2(nx, y + 1.0f), subC, L.mid.c_str());
+                    const float ny = y + dateS + 1.0f, py = ny + nameS + 2.0f;
+                    auto side = [&](const std::string& name, const std::string& title, float x0, float x1) {
+                        const float room = std::max(30.0f, x1 - x0);
+                        const float n1 = fit(nameS, name, room);
+                        dl->AddText(font, n1, ImVec2(x0, title.empty() ? ny + (y + rowH - ny - n1) * 0.4f : ny), nameC, name.c_str());
+                        if (title.empty()) { return; }
+                        if (DrawPlate(dl, title, x0, py, y + rowH - 3.0f - py, room) <= 0.0f)
+                        {
+                            const float n2 = fit(base * 0.68f, title, room);
+                            dl->AddText(font, n2, ImVec2(x0, py + 1.0f), subC, title.c_str());
+                        }
+                    };
+                    side(L.p1, L.t1, nx, midX - half);
+                    side(L.p2, L.t2, midX + half, listR - skew - 6.0f);
+                    continue;
+                }
                 const float sz = fit(base * 1.55f, L.right, (listR - listL) * 0.3f);
                 const float sw = textW(sz, L.right);
                 const float sx = listR - skew - 14.0f - sw;
@@ -1656,7 +1818,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             if (info.subRank)
             {
                 // ランキングの行: 左に順位のバッジ（1〜3位は金・銀・銅）、上の段に名前、下の段に称号、右に段位とポイント
-                const float bs = rowH * 0.66f;
+                const float bs = H * 0.078f * 0.66f;
                 const ImVec2 bc(nx + bs * 0.5f, y + rowH * 0.5f);
                 ImU32 stateC = 0;   // プレイヤー一覧: 状態の色（オンライン 緑 / 探索中 橙 / 対戦中 赤）
                 if (info.subPlayers) { stateC = L.b2 == "online" ? IM_COL32(90, 220, 130, 255) : L.b2 == "searching" ? IM_COL32(255, 180, 70, 255) : L.b2 == "in_match" ? IM_COL32(255, 100, 100, 255) : 0; }
@@ -1670,18 +1832,18 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                     dl->AddText(font, ps, ImVec2(bc.x - textW(ps, L.mid) * 0.5f, bc.y - ps * 0.5f), (medal != 0 || sel) ? IM_COL32(10, 24, 62, 255) : white, L.mid.c_str());
                 }
                 const float tx0 = nx + bs + 10.0f;
-                const float rsz = fit(base * (info.subPlayers && !L.mid.empty() ? 0.88f : 1.0f), L.right, (listR - listL) * 0.36f);
-                const float rwid = textW(rsz, L.right);
+                const float rsz = RankFit(font, base * (info.subPlayers && !L.mid.empty() ? 0.88f : 1.0f), L.right, (listR - listL) * 0.36f);
+                const float rwid = RankWidth(font, rsz, L.right);
                 float rwTot = rwid;
                 if (info.subPlayers && !L.mid.empty())
                 {
-                    dl->AddText(font, rsz, ImVec2(listR - skew - 14.0f - rwid, y + rowH * 0.06f), resC, L.right.c_str());
+                    RankText(dl, font, rsz, ImVec2(listR - skew - 14.0f - rwid, y + rowH * 0.18f), resC, L.right);
                     const float ls2 = fit(base * 0.56f, L.mid, (listR - listL) * 0.36f);
                     const float lw2 = textW(ls2, L.mid);
-                    dl->AddText(font, ls2, ImVec2(listR - skew - 14.0f - lw2, y + rowH * 0.64f), sel ? IM_COL32(40, 70, 130, 255) : (stateC != 0 ? stateC : subC), L.mid.c_str());
+                    dl->AddText(font, ls2, ImVec2(listR - skew - 14.0f - lw2, y + rowH * 0.58f), sel ? IM_COL32(40, 70, 130, 255) : (stateC != 0 ? stateC : subC), L.mid.c_str());
                     rwTot = std::max(rwid, lw2);
                 }
-                else { dl->AddText(font, rsz, ImVec2(listR - skew - 14.0f - rwid, y + (rowH - rsz) * 0.5f), resC, L.right.c_str()); }
+                else { RankText(dl, font, rsz, ImVec2(listR - skew - 14.0f - rwid, y + (rowH - rsz) * 0.5f), resC, L.right); }
                 const float room = listR - skew - 14.0f - rwTot - tx0 - 8.0f;
                 if (L.tag.empty())
                 {
@@ -1691,9 +1853,13 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 else
                 {
                     const float n1 = fit(base * 0.82f, L.left, std::max(30.0f, room));
-                    dl->AddText(font, n1, ImVec2(tx0, y + rowH * 0.05f), nameC, L.left.c_str());
-                    const float n2 = fit(base * 0.56f, L.tag, std::max(30.0f, room));
-                    dl->AddText(font, n2, ImVec2(tx0, y + rowH * 0.64f), subC, L.tag.c_str());
+                    dl->AddText(font, n1, ImVec2(tx0, y + 1.0f), nameC, L.left.c_str());
+                    const float py = y + base * 0.82f + 3.0f;
+                    if (DrawPlate(dl, L.tag, tx0, py, y + rowH - 3.0f - py, std::max(30.0f, room)) <= 0.0f)
+                    {
+                        const float n2 = fit(base * 0.72f, L.tag, std::max(30.0f, room));
+                        dl->AddText(font, n2, ImVec2(tx0, y + rowH * 0.64f), subC, L.tag.c_str());
+                    }
                 }
                 continue;
             }
@@ -1708,11 +1874,20 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             const bool hasBtn = !L.b1.empty();
             const float btnW = (listR - listL) * 0.2f;
             const float roomR = hasBtn ? btnW * 2.0f + 20.0f : (L.right.empty() ? 0.0f : std::min(textW(base, L.right) + 24.0f, (listR - nx) * 0.42f));
+            if (hasBtn)
+            {
+                // 本の一覧: 上の段に、番号とキャラ同士、下の段に、勝った人（横に並べると、長い名前が読めないほど小さくなる）
+                const float room = std::max(30.0f, listR - skew - 14.0f - nx - roomR);
+                const float n1 = fit(base * 0.86f, L.left, room);
+                dl->AddText(font, n1, ImVec2(nx, y + rowH * 0.06f + (base * 0.86f - n1) * 0.5f), nameC, L.left.c_str());
+                const float n2 = fit(base * 0.60f, L.mid, room);
+                dl->AddText(font, n2, ImVec2(nx, y + rowH * 0.62f), resC, L.mid.c_str());
+            }
             float nameMax = (listR - skew - 14.0f) - nx - roomR - (info.subReplay ? textW(base * 0.85f, L.mid) + 24.0f : 0.0f);
             if (nameMax < 20.0f) { nameMax = 20.0f; }
             const float ns = fit(base * 1.05f, L.left, nameMax);
-            dl->AddText(font, ns, ImVec2(nx, y + (rowH - ns) * 0.5f), nameC, L.left.c_str());
-            if (info.subReplay && !L.mid.empty())
+            if (!hasBtn) { dl->AddText(font, ns, ImVec2(nx, y + (rowH - ns) * 0.5f), nameC, L.left.c_str()); }
+            if (!hasBtn && info.subReplay && !L.mid.empty())
             {
                 const float ms = base * 0.85f;
                 dl->AddText(font, ms, ImVec2(nx + nameMax + 12.0f, y + (rowH - ms) * 0.5f), subC, L.mid.c_str());
@@ -1741,10 +1916,20 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             }
             (void)cy0;
         }
-        if (first > 0) { dl->AddTriangleFilled(ImVec2((listL + listR) * 0.5f, top - 10.0f), ImVec2((listL + listR) * 0.5f - 8.0f, top - 2.0f), ImVec2((listL + listR) * 0.5f + 8.0f, top - 2.0f), IM_COL32(170, 190, 225, 255)); }
-        if (first + vis < total) { dl->AddTriangleFilled(ImVec2((listL + listR) * 0.5f, bottom + 12.0f), ImVec2((listL + listR) * 0.5f - 8.0f, bottom + 4.0f), ImVec2((listL + listR) * 0.5f + 8.0f, bottom + 4.0f), IM_COL32(170, 190, 225, 255)); }
+        if (info.subRank && !info.subPage.empty())
+        {
+            // ◀ 2 / 13 ▶（端のページでは、その側の印を薄く）
+            const float ps = base * 0.72f, pw = textW(ps, info.subPage), py = top - ps - 4.0f, pcy = py + ps * 0.5f, ah = ps * 0.36f;
+            const float px1 = listR - 8.0f - ah * 2.0f, px0 = px1 - 8.0f - pw;
+            const ImU32 on = IM_COL32(255, 220, 120, 255), off = IM_COL32(80, 100, 145, 255);
+            dl->AddText(font, ps, ImVec2(px0, py), white, info.subPage.c_str());
+            dl->AddTriangleFilled(ImVec2(px0 - 8.0f - ah * 1.4f, pcy), ImVec2(px0 - 8.0f, pcy - ah), ImVec2(px0 - 8.0f, pcy + ah), first > 0 ? on : off);
+            dl->AddTriangleFilled(ImVec2(px1 + ah * 1.4f, pcy), ImVec2(px1, pcy - ah), ImVec2(px1, pcy + ah), first + vis < total ? on : off);
+        }
+        if (!paged && first > 0) { dl->AddTriangleFilled(ImVec2((listL + listR) * 0.5f, top - 10.0f), ImVec2((listL + listR) * 0.5f - 8.0f, top - 2.0f), ImVec2((listL + listR) * 0.5f + 8.0f, top - 2.0f), IM_COL32(170, 190, 225, 255)); }
+        if (!paged && first + vis < total) { dl->AddTriangleFilled(ImVec2((listL + listR) * 0.5f, bottom + 12.0f), ImVec2((listL + listR) * 0.5f - 8.0f, bottom + 4.0f), ImVec2((listL + listR) * 0.5f + 8.0f, bottom + 4.0f), IM_COL32(170, 190, 225, 255)); }
         // カード
-        const float cardH = (info.subReplay ? (rowH + gap) * 6.0f : (bottom - top)) * ((info.subReplay && info.subCard.empty()) ? 0.0f : 1.0f);
+        const float cardH = (info.subReplay ? H * 0.088f * 6.0f : (bottom - top)) * ((info.subReplay && info.subCard.empty()) ? 0.0f : 1.0f);
         if (cardH > 0.0f) {
         if (!info.subNote.empty()) { const float nsz = fit(base * 0.85f, info.subNote, W - mx - cardL); dl->AddText(font, nsz, ImVec2(cardL, top + cardH + 8.0f), IM_COL32(255, 220, 120, 255), info.subNote.c_str()); }
         const bool bigArt = !info.subReplay && info.subRank && info.rkcard.valid;   // ランキング・プレイヤー一覧: 立ち絵をどんと出して、その上に情報
@@ -1794,10 +1979,13 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             const float fyy = yy;
             face(rc.hostIdx, inL, fyy, fs);
             face(rc.guestIdx, inR - fs, fyy, fs);
-            const float sz = fit(base * 1.7f, rc.score, (inR - inL) - fs * 2.0f - 8.0f);
+            // スコアと勝ち／負けは、2 段まとめて顔の高さの中央に（下の名前の行に、かからないように）
+            const float ts = rc.tag.empty() ? 0.0f : base * 0.72f;
+            const float sz = std::min(fit(base * 1.7f, rc.score, (inR - inL) - fs * 2.0f - 8.0f), fs - ts - 2.0f);
+            const float scY = fyy + (fs - sz - ts) * 0.5f;
             const ImU32 scC = rc.kind == 4 ? IM_COL32(110, 205, 255, 255) : rc.kind == 5 ? IM_COL32(255, 140, 140, 255) : white;
-            dl->AddText(font, sz, ImVec2((inL + inR) * 0.5f - textW(sz, rc.score) * 0.5f, fyy + fs * 0.5f - sz * 0.6f), scC, rc.score.c_str());
-            if (!rc.tag.empty()) { const float ts = base * 0.85f; dl->AddText(font, ts, ImVec2((inL + inR) * 0.5f - textW(ts, rc.tag) * 0.5f, fyy + fs * 0.5f + sz * 0.5f), scC, rc.tag.c_str()); }
+            dl->AddText(font, sz, ImVec2((inL + inR) * 0.5f - textW(sz, rc.score) * 0.5f, scY), scC, rc.score.c_str());
+            if (!rc.tag.empty()) { dl->AddText(font, ts, ImVec2((inL + inR) * 0.5f - textW(ts, rc.tag) * 0.5f, scY + sz), scC, rc.tag.c_str()); }
             yy += fs + 4.0f;
             const float nsz = base * 0.78f;
             const float hn = fit(nsz, rc.host, colW), gn = fit(nsz, rc.guest, colW);
@@ -1811,6 +1999,19 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             dl->AddLine(ImVec2(inL, yy - 4.0f), ImVec2(inR, yy - 4.0f), IM_COL32(80, 110, 175, 200), 1.2f);
             // ゲームごとの行: 番号、キャラ同士、勝ったほうに印
             const float gs = base * 0.78f;
+            // 番号 / ホストのキャラ / 印 / ゲストのキャラ。真ん中は、印のぶんを必ず空ける
+            const float mk = gs * 0.28f, nameL = inL + 16.0f, midX = (nameL + inR) * 0.5f, cw2 = midX - mk - 4.0f - nameL;
+            auto charName = [&](const std::string& name, bool right, float y, ImU32 c) {
+                auto put = [&](const std::string& t, float size, float ty) { const float s1 = fit(size, t, cw2); dl->AddText(font, s1, ImVec2(right ? inR - textW(s1, t) : nameL, ty + (size - s1) * 0.5f), c, t.c_str()); };
+                const size_t par = name.find('(');
+                if (par == std::string::npos || par == 0 || textW(gs, name) <= cw2) { put(name, gs, y); return; }
+                // 「名雪(寝ぼけ)」のように長い名前は、かっこの前後で 2 段にする
+                std::string head = name.substr(0, par);
+                while (!head.empty() && head.back() == ' ') { head.pop_back(); }
+                put(head, gs * 0.80f, y - gs * 0.20f);
+                put(name.substr(par), gs * 0.62f, y + gs * 0.60f);
+            };
+            yy += 2.0f;
             for (const auto& g : rc.games)
             {
                 if (yy + gs > top + cardH - 18.0f) { break; }
@@ -1818,14 +2019,11 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 std::snprintf(nb, sizeof(nb), "%d", g.no);
                 dl->AddText(font, gs, ImVec2(inL, yy), IM_COL32(150, 180, 225, 255), nb);
                 const std::string hh = g.h.empty() ? std::string("-") : g.h, gg = g.g.empty() ? std::string("-") : g.g;
-                const float cw2 = (inR - inL - 24.0f) * 0.5f - 6.0f;
-                const float h1 = fit(gs, hh, cw2), g1 = fit(gs, gg, cw2);
-                dl->AddText(font, h1, ImVec2(inL + 16.0f, yy), g.win == 0 ? gold : white, hh.c_str());
-                dl->AddText(font, g1, ImVec2(inR - textW(g1, gg), yy), g.win == 1 ? gold : white, gg.c_str());
-                const float mk = gs * 0.28f;
-                const float mxp = (inL + inR) * 0.5f + 8.0f;
-                if (g.win == 0) { dl->AddTriangleFilled(ImVec2(mxp - mk - 10.0f, yy + gs * 0.5f), ImVec2(mxp - 10.0f, yy + gs * 0.5f - mk), ImVec2(mxp - 10.0f, yy + gs * 0.5f + mk), gold); }
-                else if (g.win == 1) { dl->AddTriangleFilled(ImVec2(mxp + mk + 10.0f, yy + gs * 0.5f), ImVec2(mxp + 10.0f, yy + gs * 0.5f - mk), ImVec2(mxp + 10.0f, yy + gs * 0.5f + mk), gold); }
+                charName(hh, false, yy, g.win == 0 ? gold : white);
+                charName(gg, true, yy, g.win == 1 ? gold : white);
+                const float my = yy + gs * 0.5f;
+                if (g.win == 0) { dl->AddTriangleFilled(ImVec2(midX - mk * 0.5f, my), ImVec2(midX + mk * 0.5f, my - mk), ImVec2(midX + mk * 0.5f, my + mk), gold); }
+                else if (g.win == 1) { dl->AddTriangleFilled(ImVec2(midX + mk * 0.5f, my), ImVec2(midX - mk * 0.5f, my - mk), ImVec2(midX - mk * 0.5f, my + mk), gold); }
                 yy += gs * 1.5f;
             }
             const std::string vt = std::string(netplay::i18n::Tr("Video")) + " " + std::to_string(rc.videos);
@@ -1869,9 +2067,21 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 by -= ls2; shadowText(ls2, by, rk.lines[static_cast<size_t>(li)], IM_COL32(180, 200, 235, 255)); by -= 3.0f;
             }
             if (!rk.rating.empty()) { const float rs = fit(base * 0.85f, rk.rating, tmax); by -= rs; shadowText(rs, by, rk.rating, IM_COL32(215, 226, 245, 255)); by -= 3.0f; }
-            if (!rk.tier.empty()) { const float ts = fit(base * 1.25f, rk.tier, tmax); by -= ts; shadowText(ts, by, rk.tier, gold); by -= 4.0f; }
+            if (!rk.tier.empty())
+            {
+                const float ts = RankFit(font, base * 1.25f, rk.tier, tmax), th = RankHeight(ts, rk.tier);
+                by -= th;
+                RankText(dl, font, ts, ImVec2(tx, by + (th - ts) * 0.5f), gold, rk.tier, IM_COL32(0, 6, 24, 235));
+                by -= 4.0f;
+            }
             { const float ns = fit(base * 1.3f, rk.name, tmax); by -= ns; shadowText(ns, by, rk.name, white); by -= 4.0f; }
-            if (!rk.title.empty())
+            if (PlateTex(rk.title) != nullptr)
+            {
+                const float ph = base * 1.5f;
+                by -= ph + 2.0f;
+                DrawPlate(dl, rk.title, tx, by, ph, tmax);
+            }
+            else if (!rk.title.empty())
             {
                 const float ts = fit(base * 0.72f, rk.title, tmax - 14.0f);
                 const float tw = textW(ts, rk.title) + 14.0f;
@@ -1886,8 +2096,8 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             if (L.kind == 2)
             {
                 const float rs = L.right.empty() ? 0.0f : fit(base * 1.0f, L.right, (inR - inL) * 0.45f);
-                const float ns = fit(base * 1.5f, L.left, inR - inL);
-                dl->AddText(font, ns, ImVec2(inL, yy), white, L.left.c_str());
+                const float ns = TitledFit(font, base * 1.5f, L.left, inR - inL);
+                TitledText(dl, font, ns, ImVec2(inL, yy), white, L.left);
                 yy += ns + 8.0f;
                 if (!L.right.empty()) { dl->AddText(font, rs, ImVec2(inL, yy), gold, L.right.c_str()); yy += rs + 14.0f; }
             }
@@ -2027,11 +2237,14 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 float nx = m.mine ? (rx1 - 11.0f) : (rx0 + 11.0f);
                 const float nw = textW(ns, nl);
                 const float tsz = ns * 0.92f;
-                const float tw = m.title.empty() ? 0.0f : textW(tsz, m.title) + 12.0f;
+                const bool chatPlate = PlateTex(m.title) != nullptr;
+                const float chatPlateH = ns + 5.0f;
+                const float tw = m.title.empty() ? 0.0f : (chatPlate ? chatPlateH * kPlateAspect : textW(tsz, m.title) + 12.0f);
                 const float rowW = nw + (m.title.empty() ? 0.0f : tw + 6.0f);
                 float cx = m.mine ? (nx - rowW) : nx;
                 dl->AddText(font, ns, ImVec2(cx, y), nameC, nl.c_str());
-                if (!m.title.empty())
+                if (chatPlate) { DrawPlate(dl, m.title, cx + nw + 6.0f, y - 2.0f, chatPlateH); }
+                else if (!m.title.empty())
                 {
                     const float chx = cx + nw + 6.0f;
                     dl->AddRectFilled(ImVec2(chx, y - 1.0f), ImVec2(chx + tw, y + ns + 2.0f), IM_COL32(10, 24, 70, 230), 2.0f);
@@ -2120,11 +2333,13 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         (void)none;
         const float sk = W * 0.035f;
         const float px = panelL + sk + W * 0.02f, pr = W - W * 0.03f, pw = pr - px;
-        float yy = y1 + H * 0.025f;
+        // 自分のプロフィールは、称号の行を高くした分（プレートを、称号の一覧と同じ大きさで出す）、ほかの余白を詰める。下の「最近の対戦」を、いままでの位置に保つ
+        const bool tight = info.titleEdit;
+        float yy = y1 + H * (tight ? 0.018f : 0.025f);
         const ImU32 sub1 = IM_COL32(150, 185, 235, 255), gold = IM_COL32(255, 220, 120, 255), lineC = IM_COL32(80, 110, 175, 200);
         // ---- バナー: 左に選んだキャラの顔、右に名前・称号・段位
         {
-            const float bh = (info.prof.userId.empty() ? 0.0f : H * 0.02f) + (info.titleEdit ? H * 0.125f : (info.prof.titleText.empty() ? H * 0.12f : H * 0.165f));
+            const float bh = (info.prof.userId.empty() ? 0.0f : H * 0.02f) + (info.titleEdit ? H * 0.125f : (info.prof.titleText.empty() ? H * 0.12f : H * 0.165f)) + ((!info.titleEdit && PlateTex(info.prof.titleText) != nullptr) ? base * 0.6f : 0.0f);
             dl->AddRectFilledMultiColor(ImVec2(px, yy), ImVec2(pr, yy + bh), IM_COL32(22, 50, 120, 255), IM_COL32(52, 96, 190, 255), IM_COL32(40, 80, 170, 255), IM_COL32(16, 38, 100, 255));
             dl->AddRect(ImVec2(px, yy), ImVec2(pr, yy + bh), IM_COL32(120, 170, 240, 220), 0.0f, 0, 1.4f);
             const float pS = bh - 8.0f;
@@ -2154,13 +2369,19 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             }
             dl->AddRect(q0, q1, IM_COL32(180, 205, 245, 255), 0.0f, 0, 1.6f);
             const float tx = q1.x + 10.0f, tr = pr - 8.0f;
-            const float rs = info.prof.rankText.empty() ? 0.0f : fit(base * 1.2f, info.prof.rankText, (tr - tx) * 0.5f);
-            const float ns = fit(base * 1.35f, info.prof.name, (tr - tx) - (rs > 0.0f ? textW(rs, info.prof.rankText) + 12.0f : 0.0f));
+            const float rs = info.prof.rankText.empty() ? 0.0f : RankFit(font, base * 1.2f, info.prof.rankText, (tr - tx) * 0.5f);
+            const float ns = fit(base * 1.35f, info.prof.name, (tr - tx) - (rs > 0.0f ? RankWidth(font, rs, info.prof.rankText) + 12.0f : 0.0f));
             dl->AddText(font, ns, ImVec2(tx + 1.5f, yy + 6.0f + 1.5f), IM_COL32(0, 8, 30, 230), info.prof.name.c_str());
             dl->AddText(font, ns, ImVec2(tx, yy + 6.0f), white, info.prof.name.c_str());
-            if (rs > 0.0f) { dl->AddText(font, rs, ImVec2(tr - textW(rs, info.prof.rankText), yy + 6.0f + (ns - rs) * 0.5f), gold, info.prof.rankText.c_str()); }
+            if (rs > 0.0f) { RankText(dl, font, rs, ImVec2(tr - RankWidth(font, rs, info.prof.rankText), yy + 6.0f + (ns - rs) * 0.5f), gold, info.prof.rankText); }
             float by2 = yy + 6.0f + ns + 6.0f;
-            if (!info.prof.titleText.empty() && !info.titleEdit)
+            if (!info.titleEdit && PlateTex(info.prof.titleText) != nullptr)
+            {
+                const float ph = base * 1.6f;
+                DrawPlate(dl, info.prof.titleText, tx, by2, ph, tr - tx);
+                by2 += ph + 4.0f;
+            }
+            else if (!info.prof.titleText.empty() && !info.titleEdit)
             {
                 const float ts = fit(base * 0.8f, info.prof.titleText, (tr - tx) - 14.0f);
                 dl->AddRectFilled(ImVec2(tx, by2), ImVec2(tx + textW(ts, info.prof.titleText) + 12.0f, by2 + ts + 6.0f), IM_COL32(10, 24, 70, 200), 2.0f);
@@ -2182,7 +2403,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         const float colW = pw * 0.52f;
         if (info.titleEdit)
         {
-            const float trH = H * 0.056f, tskew = trH * 0.22f;
+            const float trH = H * 0.078f, tskew = H * 0.056f * 0.22f;
             for (int k = 0; k < (info.titleHasParam ? 2 : 1); ++k)
             {
                 const bool tsel = (info.titleFocus == k);
@@ -2199,10 +2420,12 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 const float vmax = (x3 - x1) * 0.62f;
                 const float vs = fit(base * 0.85f, val, vmax);
                 const float vcx = x3 - (x3 - x1) * 0.38f;
+                const float pkH = std::min(H * 0.082f * 0.80f, vmax / kPlateAspect);   // 称号の一覧のプレートと同じ高さ
+                if (k != 0 || DrawPlate(dl, val, vcx - pkH * kPlateAspect * 0.5f, yy + (trH - pkH) * 0.5f, pkH) <= 0.0f)
                 dl->AddText(font, vs, ImVec2(vcx - textW(vs, val) * 0.5f, yy + (trH - vs) * 0.5f), ed ? IM_COL32(0, 90, 220, 255) : (tsel ? white : IM_COL32(110, 205, 255, 255)), val.c_str());
                 if (ed)
                 {
-                    const float acy = yy + trH * 0.5f, ah = trH * 0.2f;
+                    const float acy = yy + trH * 0.5f, ah = H * 0.056f * 0.2f;
                 const float lx = vcx - vmax * 0.5f - 4.0f, rx = vcx + vmax * 0.5f + 4.0f;
                 dl->AddTriangleFilled(ImVec2(lx - ah * 0.7f, acy), ImVec2(lx + ah * 0.3f, acy - ah), ImVec2(lx + ah * 0.3f, acy + ah), fg);
                 dl->AddTriangleFilled(ImVec2(rx + ah * 0.7f, acy), ImVec2(rx - ah * 0.3f, acy - ah), ImVec2(rx - ah * 0.3f, acy + ah), fg);
@@ -2211,7 +2434,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             }
             if (!info.titleNote.empty()) { dl->AddText(font, base * 0.7f, ImVec2(px, yy), gold, info.titleNote.c_str()); yy += base * 0.7f + 2.0f; }
         }
-        if (info.titleEdit) { yy += H * 0.012f; }
+        if (info.titleEdit) { yy += H * 0.004f; }
         const float blockTop = yy;
         {
             // 左: 選択キャラ、称号の行（◀ 値 ▶）
@@ -2274,23 +2497,26 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             }
             yy = (std::max)(yy, cc.y + R + 4.0f);
         }
-        yy += H * 0.008f;
+        yy += H * (tight ? 0.004f : 0.008f);
         // ---- 戦績
         {
             dl->AddText(font, base * 0.85f, ImVec2(px, yy), sub1, netplay::i18n::Tr("Record"));
             dl->AddLine(ImVec2(px, yy + base * 0.85f + 3.0f), ImVec2(pr, yy + base * 0.85f + 3.0f), lineC, 1.2f);
             yy += base * 0.85f + 7.0f;
-            const float ls = base * 0.92f;
+            const float ls = base * 0.92f, wx = px + pw * 0.34f;
+            // 勝・敗・分の桁が多いと、右の勝率に重なる。3 行のうち、いちばん狭い行に合わせて、3 行とも同じ大きさに縮める
+            float ws = ls;
+            for (const auto& r : info.prof.rec) { ws = (std::min)(ws, fit(ls, r.wl, pr - textW(ls, r.rate) - 8.0f - wx)); }
             for (int k = 0; k < 3; ++k)
             {
                 const auto& r = info.prof.rec[k];
                 dl->AddText(font, ls, ImVec2(px, yy), white, r.label.c_str());
-                dl->AddText(font, ls, ImVec2(px + pw * 0.34f, yy), IM_COL32(205, 218, 240, 255), r.wl.c_str());
+                dl->AddText(font, ws, ImVec2(wx, yy + (ls - ws) * 0.5f), IM_COL32(205, 218, 240, 255), r.wl.c_str());
                 dl->AddText(font, ls, ImVec2(pr - textW(ls, r.rate), yy), gold, r.rate.c_str());
                 yy += ls * 1.25f;
             }
         }
-        yy += H * 0.008f;
+        yy += H * (tight ? 0.004f : 0.008f);
         // ---- 最近の対戦
         if (yy < H * 0.76f)
         {
@@ -2353,6 +2579,8 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                     const float vmax = (x3 - x1) * 0.58f;
                     const float vs = fit(base * 0.95f, val, vmax);
                     const float vcx = x3 - (x3 - x1) * 0.36f;
+                    const float pkH = std::min(trH * 0.86f, vmax / kPlateAspect);
+                    if (k != 0 || DrawPlate(dl, val, vcx - pkH * kPlateAspect * 0.5f, yy + (trH - pkH) * 0.5f, pkH) <= 0.0f)
                     dl->AddText(font, vs, ImVec2(vcx - textW(vs, val) * 0.5f, yy + (trH - vs) * 0.5f), tsel ? IM_COL32(0, 90, 220, 255) : IM_COL32(110, 205, 255, 255), val.c_str());
                     const float acy = yy + trH * 0.5f, ah = trH * 0.2f;
                     const float lx = vcx - vmax * 0.5f - 6.0f, rx = vcx + vmax * 0.5f + 6.0f;
@@ -2377,8 +2605,8 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             case 2:
             {
                 const float rs = L.right.empty() ? 0.0f : fit(base * 1.15f, L.right, (x3 - x1) * 0.4f);
-                const float ns = fit(base * 1.4f, L.left, (x3 - x1) * 0.55f);
-                dl->AddText(font, ns, ImVec2(x1, yy), white, L.left.c_str());
+                const float ns = TitledFit(font, base * 1.4f, L.left, (x3 - x1) * 0.55f);
+                TitledText(dl, font, ns, ImVec2(x1, yy), white, L.left);
                 if (!L.right.empty())
                 {
                     dl->AddText(font, rs, ImVec2(x3 - textW(rs, L.right), yy + (ns - rs) * 0.5f), IM_COL32(255, 220, 120, 255), L.right.c_str());
@@ -2492,11 +2720,10 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             float ty = aB - 8.0f;
             if (!info.profileRank.empty())
             {
-                const float s2 = fit(base * 1.15f, info.profileRank, W * 0.4f);
-                const float x = aR - 10.0f - textW(s2, info.profileRank);
-                ty -= s2;
-                dl->AddText(font, s2, ImVec2(x + 1.5f, ty + 1.5f), shadow, info.profileRank.c_str());
-                dl->AddText(font, s2, ImVec2(x, ty), IM_COL32(255, 220, 120, 255), info.profileRank.c_str());
+                const float s2 = RankFit(font, base * 1.15f, info.profileRank, W * 0.4f), h2 = RankHeight(s2, info.profileRank);
+                const float x = aR - 10.0f - RankWidth(font, s2, info.profileRank);
+                ty -= h2;
+                RankText(dl, font, s2, ImVec2(x, ty + (h2 - s2) * 0.5f), IM_COL32(255, 220, 120, 255), info.profileRank, shadow);
                 ty -= 4.0f;
             }
             if (!info.profileName.empty())
@@ -2522,8 +2749,8 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         }
         if (!info.profileRank.empty())
         {
-            const float s2 = fit(base * 1.0f, info.profileRank, inW);
-            dl->AddText(font, s2, ImVec2(px + 12.0f, firstY + ph - s2 - 12.0f), IM_COL32(255, 220, 120, 255), info.profileRank.c_str());
+            const float s2 = RankFit(font, base * 1.0f, info.profileRank, inW), h2 = RankHeight(s2, info.profileRank);
+            RankText(dl, font, s2, ImVec2(px + 12.0f, firstY + ph - h2 - 12.0f + (h2 - s2) * 0.5f), IM_COL32(255, 220, 120, 255), info.profileRank);
         }
         }
     }
@@ -2578,8 +2805,8 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         }
         std::string right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.tabIndex == 0 ? "Up/Down: select   Left/Right: change   Down(end): Back" : "Left/Right: tabs   Up: tab row   Down: Back"));
         if (info.multiGrid || info.netCards) { right = info.backHint + std::string("      ") + netplay::i18n::Tr("Left/Right: select   Enter: open   Esc: close"); }
-        else if (info.subFull) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.subReplay ? "Left/Right: page / button   Enter: open / press" : "Up/Down: select   Esc: back")); }
-        else if (info.tabless && info.titleEdit) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.titleEditing ? "Up/Down: row   Left/Right: choose   Enter: save   Esc: cancel" : "Enter: change title   Down: Back   Esc: back")); }
+        else if (info.subFull) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.subReplayList ? "Up/Down: select   Left/Right: page   Enter: open   Esc: back" : info.subReplay ? "Left/Right: page / button   Enter: open / press" : info.subRank ? "Up/Down: select   Left/Right: page   Enter: profile   Esc: back" : "Up/Down: select   Esc: back")); }
+        else if (info.tabless && info.titleEdit) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.titleEditing ? "Up/Down: select   Left/Right: page   Enter: choose   Esc: back" : "Enter: change title   Down: Back   Esc: back")); }
         else if (info.tabless) { right = info.backHint + "      " + std::string(netplay::i18n::Tr("Down: Back   Esc: back")); }
         if (info.newsView) { right = info.backHint + "      " + std::string(netplay::i18n::Tr("Up/Down: scroll   Enter: back")); }
         if (info.chatOnly) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.chatPicker ? "Left/Right: category   Up/Down: select   Enter: send   Esc: back" : "Enter: phrases   Down: Back   Esc: close")); }
@@ -2602,6 +2829,59 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         else
         {
         dl->AddText(font, rs, ImVec2(W - mx - rw, by + 3.0f), IM_COL32(170, 190, 225, 255), right.c_str());
+        }
+    }
+
+    // 称号の一覧（プロフィールで、称号の行を決定すると開く）。画面の中央に重ねる。画像のある称号はプレート、無いものは文字
+    if (info.titleListOpen && !info.titleList.empty())
+    {
+        const int count = static_cast<int>(info.titleList.size());
+        const int sel = std::max(0, std::min(count - 1, info.titleListSel));
+        const int kRows = 7;
+        const float rh = H * 0.082f, headH = H * 0.075f, padX = W * 0.03f;
+        const float pw = W * 0.50f, ph = headH + rh * kRows + H * 0.035f;
+        const float px0 = (W - pw) * 0.5f, py0 = (H - ph) * 0.5f - H * 0.02f;
+        dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), IM_COL32(0, 4, 18, 150));
+        dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(8, 18, 52, 250), 6.0f);
+        dl->AddRect(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(120, 190, 255, 255), 6.0f, 0, 2.0f);
+        const float hs = fit(base * 1.05f, info.titleListHead, pw - padX * 2.0f - base * 4.0f);
+        dl->AddText(font, hs, ImVec2(px0 + padX, py0 + (headH - hs) * 0.5f), IM_COL32(110, 205, 255, 255), info.titleListHead.c_str());
+        char cnt[32] = {};
+        std::snprintf(cnt, sizeof(cnt), "%d / %d", sel + 1, count);
+        const float cs = base * 0.75f;
+        dl->AddText(font, cs, ImVec2(px0 + pw - padX - textW(cs, cnt), py0 + (headH - cs) * 0.5f), IM_COL32(170, 190, 225, 255), cnt);
+        dl->AddLine(ImVec2(px0 + padX * 0.5f, py0 + headH), ImVec2(px0 + pw - padX * 0.5f, py0 + headH), line, 1.0f);
+        // 見える範囲: カーソルが、なるべく真ん中に来るように
+        int first = sel - kRows / 2;
+        if (first > count - kRows) { first = count - kRows; }
+        if (first < 0) { first = 0; }
+        const float listY = py0 + headH + H * 0.012f;
+        for (int r = 0; r < kRows && first + r < count; ++r)
+        {
+            const int i = first + r;
+            const std::string& t = info.titleList[static_cast<size_t>(i)];
+            const float y = listY + rh * r;
+            const bool cur = (i == sel);
+            if (cur)
+            {
+                dl->AddRectFilled(ImVec2(px0 + padX * 0.5f, y + 1.0f), ImVec2(px0 + pw - padX * 0.5f, y + rh - 1.0f), IM_COL32(40, 90, 190, 235), 4.0f);
+                dl->AddRect(ImVec2(px0 + padX * 0.5f, y + 1.0f), ImVec2(px0 + pw - padX * 0.5f, y + rh - 1.0f), IM_COL32(255, 226, 140, 255), 4.0f, 0, 2.0f);
+            }
+            const float plateH = rh * 0.80f, plateW = plateH * kPlateAspect;
+            const float cxm = px0 + pw * 0.5f;
+            if (DrawPlate(dl, t, cxm - plateW * 0.5f, y + (rh - plateH) * 0.5f, plateH, pw - padX * 2.0f) <= 0.0f)
+            {
+                const float ts = fit(base * 1.0f, t, pw - padX * 2.0f);
+                dl->AddText(font, ts, ImVec2(cxm - textW(ts, t) * 0.5f, y + (rh - ts) * 0.5f), cur ? white : IM_COL32(205, 220, 245, 255), t.c_str());
+            }
+        }
+        // 上下に続きがあるしるし
+        const float ax = px0 + pw - padX * 0.9f, ah = rh * 0.16f;
+        if (first > 0) { dl->AddTriangleFilled(ImVec2(ax, listY - ah * 0.2f), ImVec2(ax - ah, listY + ah), ImVec2(ax + ah, listY + ah), white); }
+        if (first + kRows < count)
+        {
+            const float yb = listY + rh * kRows;
+            dl->AddTriangleFilled(ImVec2(ax, yb + ah * 0.2f), ImVec2(ax - ah, yb - ah), ImVec2(ax + ah, yb - ah), white);
         }
     }
 }
@@ -3469,15 +3749,16 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
             // 名前の下に、段位（ランク・フリーとも）。ランクでは、自分の側に、ポイントと、この対戦での増減
             const std::string& rank = side == 0 ? info.rmMeRank : info.rmOppRank;
             if (rank.empty()) { text(ns, nx, cy - ns * 0.5f, ink, name); continue; }
-            text(ns, nx, cy - 16.0f * u, ink, name);
+            text(ns, nx, cy - (RankTex(rank, nullptr) != nullptr ? 19.0f : 16.0f) * u, ink, name);   // 段位が画像のときは、背が高いので、名前を少し上へ
             std::string line2 = rank;
             if (side == 0 && !info.rmPoints.empty()) { line2 += " " + info.rmPoints; }
             const std::string delta = side == 0 ? info.rmDelta : std::string();
             const float gapD = delta.empty() ? 0.0f : 6.0f * u;
-            const float rs = fit(12.5f * u, line2 + delta, maxW - gapD);
-            const float lw = width(rs, line2), dw = delta.empty() ? 0.0f : width(rs, delta);
+            const float full = RankWidth(font, 12.5f * u, line2) + (delta.empty() ? 0.0f : width(12.5f * u, delta));
+            const float rs = full > maxW - gapD && full > 0.0f ? 12.5f * u * (maxW - gapD) / full : 12.5f * u;
+            const float lw = RankWidth(font, rs, line2), dw = delta.empty() ? 0.0f : width(rs, delta);
             const float rx = side == 0 ? W * 0.5f - edge - lamps - lw - gapD - dw : W * 0.5f + edge + lamps;
-            text(rs, rx, cy + 3.0f * u, sub, line2);
+            RankText(dl, font, rs, ImVec2(rx, cy + 3.0f * u), sub, line2);
             if (!delta.empty()) { text(rs, rx + lw + gapD, cy + 3.0f * u, info.rmDeltaSign > 0 ? green : info.rmDeltaSign < 0 ? coral : sub, delta); }
         }
     }
@@ -3501,7 +3782,7 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
     const bool showDelta = !showPeer && !info.rmDelta.empty();
     const std::string ptsLabel = info.rmMeRank + " " + info.rmPoints;
     const float dS = 17.0f * u, pS = 12.5f * u;
-    const float stateW = showPeer ? (std::min)(width(ss, who + info.rmPeerNote), 190.0f * u) : showDelta ? width(pS, ptsLabel) + 8.0f * u + width(dS, info.rmDelta) : 0.0f;
+    const float stateW = showPeer ? (std::min)(width(ss, who + info.rmPeerNote), 190.0f * u) : showDelta ? RankWidth(font, pS, ptsLabel) + 8.0f * u + width(dS, info.rmDelta) : 0.0f;
     const float rowY = y0 + 12.0f * u;
     if (showPeer)
     {
@@ -3531,7 +3812,7 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
     if (showDelta)
     {
         const float dw = width(dS, info.rmDelta);
-        text(pS, x1 - pad - stateW, rowY + 9.0f * u - pS * 0.5f, sub, ptsLabel);
+        RankText(dl, font, pS, ImVec2(x1 - pad - stateW, rowY + 9.0f * u - pS * 0.5f), sub, ptsLabel);
         text(dS, x1 - pad - dw, rowY + 9.0f * u - dS * 0.5f, info.rmDeltaSign > 0 ? green : info.rmDeltaSign < 0 ? coral : ink, info.rmDelta);
     }
     const float qs = fit(16.0f * u, info.title, cw - pad * 2.0f - stateW - 26.0f * u);
@@ -3658,7 +3939,7 @@ void DrawRankedDialog()
             return (w > areaW && w > 0.0f) ? size * (areaW / w) : size;
         };
         const float tSz = fitW(base * 1.05f, info.title);
-        const float dSz = info.detail.empty() ? 0.0f : fitW(base * 0.95f, info.detail);
+        const float dSz = info.detail.empty() ? 0.0f : VersusFit(font, base * 0.95f, info.detail, info.detailRank, areaW);
         const float bSz = base * 0.72f;
         const float hSz = info.hint.empty() ? 0.0f : fitW(base * 0.8f, info.hint);
         const float bPad = 3.0f;
@@ -3691,8 +3972,8 @@ void DrawRankedDialog()
         if (dSz > 0.0f)
         {
             y += gp;
-            const float w = textW(dSz, info.detail);
-            dl->AddText(font, dSz, ImVec2(cxA - w * 0.5f, y), IM_COL32(255, 220, 120, 255), info.detail.c_str());
+            const float w = VersusWidth(font, dSz, info.detail, info.detailRank);
+            VersusText(dl, font, dSz, ImVec2(cxA - w * 0.5f, y), IM_COL32(255, 220, 120, 255), info.detail, info.detailRank);
             y += dSz;
         }
         if (false)   // 帯には、ボタンは出さない
@@ -3734,7 +4015,7 @@ void DrawRankedDialog()
         return (w > maxTextW && w > 0.0f) ? size * (maxTextW / w) : size;
     };
     const float msgSize = fit(base * 1.05f * k, info.title);
-    const float detSize = info.detail.empty() ? msgSize : fit(base * 1.05f * k, info.detail);
+    const float detSize = info.detail.empty() ? msgSize : VersusFit(font, base * 1.05f * k, info.detail, info.detailRank, maxTextW);
     const float btnSize = base * 1.1f * k;
     const float hintSz = info.hint.empty() ? base * 0.8f * k : fit(base * 0.8f * k, info.hint);
     const float gap = compact ? 4.0f : 12.0f;
@@ -3750,7 +4031,7 @@ void DrawRankedDialog()
     contentH += info.buttonCount * (btnH + btnPad);
     if (!info.hint.empty()) { contentH += gap + hintSz; }
 
-    float contentW = (std::max)(textW(msgSize, info.title), info.detail.empty() ? 0.0f : textW(detSize, info.detail));
+    float contentW = (std::max)(textW(msgSize, info.title), info.detail.empty() ? 0.0f : VersusWidth(font, detSize, info.detail, info.detailRank));
     contentW = (std::max)(contentW, W * (compact ? 0.0f : 0.55f));
     if (compact) { contentW = (std::max)(contentW, textW(hintSz, info.hint)); }
     const float cx = compact ? (W * 0.012f + pad + contentW * 0.5f) : W * 0.5f;     // 中心の x
@@ -3775,8 +4056,8 @@ void DrawRankedDialog()
     }
     if (!info.detail.empty())
     {
-        const float w = textW(detSize, info.detail);
-        dl->AddText(font, detSize, ImVec2(cx - w * 0.5f, y), IM_COL32(255, 220, 120, 255), info.detail.c_str());
+        const float w = VersusWidth(font, detSize, info.detail, info.detailRank);
+        VersusText(dl, font, detSize, ImVec2(cx - w * 0.5f, y), IM_COL32(255, 220, 120, 255), info.detail, info.detailRank);
         y += detSize + gap;
     }
     for (int i = 0; i < info.buttonCount; ++i)

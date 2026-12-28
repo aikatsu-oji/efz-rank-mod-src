@@ -443,6 +443,8 @@ bool ParseReplaySearch(const std::string& body, ReplaySearch* out)
         m.role = it.StringOr("role");
         m.winner = it.StringOr("winner");
         m.at = static_cast<long long>(it.NumberOr("at", 0.0));
+        if (const json::Value* t = it.Find("hostTitle"); t != nullptr && t->IsObject()) { m.hostTitle = ParseTitleRef(*t); }
+        if (const json::Value* t = it.Find("guestTitle"); t != nullptr && t->IsObject()) { m.guestTitle = ParseTitleRef(*t); }
         const json::Value* games = it.Find("games");
         if (games != nullptr && games->IsArray())
         {
@@ -652,8 +654,48 @@ bool ParseTitleCatalog(const std::string& body, TitleCatalog* out)
         if (n.ja.size() > 96 || n.en.size() > 96) { continue; }     // a name this long is not a title
         cat.titles[id] = std::move(n);
         cat.order.push_back(id);
+        // Plate images (optional). Ids that do not look like Drive file ids are dropped (the text is shown instead).
+        TitleImages im;
+        if (const json::Value* image = t.Find("image"); image != nullptr && image->IsObject())
+        {
+            im.ja = image->StringOr("ja");
+            im.en = image->StringOr("en");
+            if (!ImageIdOk(im.ja)) { im.ja.clear(); }
+            if (!ImageIdOk(im.en)) { im.en.clear(); }
+        }
+        if (const json::Value* images = t.Find("images"); images != nullptr && images->IsObject())
+        {
+            auto read = [images](const char* lang, std::map<std::string, std::string>* out) {
+                const json::Value* m = images->Find(lang);
+                if (m == nullptr || !m->IsObject()) { return; }
+                for (const auto& kv : m->object)
+                {
+                    if (kv.first.empty() || kv.first.size() > 40 || kv.second.type != json::Value::Type::String || !ImageIdOk(kv.second.string) || out->size() >= 200) { continue; }
+                    (*out)[kv.first] = kv.second.string;
+                }
+            };
+            read("ja", &im.byParamJa);
+            read("en", &im.byParamEn);
+        }
+        if (!im.ja.empty() || !im.en.empty() || !im.byParamJa.empty() || !im.byParamEn.empty()) { cat.images[id] = std::move(im); }
     }
     if (cat.titles.empty()) { return false; }
+    // Images of the ranks themselves (optional): [{ "tier": 20, "image": { "ja": id, "en": id } }]
+    if (const json::Value* ranks = root.Find("ranks"); ranks != nullptr && ranks->IsArray())
+    {
+        for (const json::Value& r : ranks->array)
+        {
+            const json::Value* image = r.IsObject() ? r.Find("image") : nullptr;
+            const int tier = r.IsObject() ? static_cast<int>(r.NumberOr("tier", -1.0)) : -1;
+            if (image == nullptr || !image->IsObject() || tier < 0 || tier > 99) { continue; }
+            std::pair<std::string, std::string> im(image->StringOr("ja"), image->StringOr("en"));
+            if (!ImageIdOk(im.first)) { im.first.clear(); }
+            if (!ImageIdOk(im.second)) { im.second.clear(); }
+            if (!im.first.empty() || !im.second.empty()) { cat.rankImages[tier] = std::move(im); }
+        }
+    }
+    cat.imageUrl = root.StringOr("imageUrl");
+    if (!ImageUrlOk(cat.imageUrl)) { cat.imageUrl.clear(); cat.images.clear(); cat.rankImages.clear(); }
     const json::Value* chars = root.Find("characters");
     if (chars != nullptr && chars->IsArray())
     {
@@ -678,7 +720,7 @@ bool PutMyTitle(const std::string& serverUrl, const std::string& token, const st
     if (!UrlOk(serverUrl, err)) { return false; }
     if (token.empty()) { *err = "not registered"; return false; }
     auto plain = [](const std::string& v) { for (const char c : v) { if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) { return false; } } return v.size() <= 64; };
-    if (!plain(id) || !plain(chr) || years < 0 || years > 99) { *err = "invalid argument"; return false; }
+    if (!plain(id) || !TitleCharOk(chr) || years < 0 || years > 99) { *err = "invalid argument"; return false; }
     std::string body = "{\"title\":";
     body += id.empty() ? std::string("null") : "\"" + id + "\"";
     body += ",\"char\":" + (chr.empty() ? std::string("null") : "\"" + chr + "\"");
