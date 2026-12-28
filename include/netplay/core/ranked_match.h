@@ -31,6 +31,7 @@ enum class Event { None, Connected, Abort };
 void Begin(ranked::UdpBridge* bridge, const Params& params);
 Event Poll(std::string* abortReason, std::string* abortDetail = nullptr);   // "self" / "quit"
 void Tick();
+void RestoreIniWhenIdle();   // EfzRevival.ini の Port / Address の控えが残っていたら戻す（毎フレーム呼んでよい）
 void End(const char* why, bool cancelSession = true);              // stops threads, cancels the netplay session; safe to call when idle
 bool Active();
 

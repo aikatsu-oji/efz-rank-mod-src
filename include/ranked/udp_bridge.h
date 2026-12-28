@@ -69,6 +69,9 @@ public:
 
     // Local side. Returns false on bind failure. bridgePortOut is the 127.0.0.1 port bound (guest connects Revival to it).
     bool StartLocal(bool hostRole, uint16_t revivalPort, uint16_t bridgePort, uint16_t* bridgePortOut, std::string* outError);
+    // host: ゲームの待ち受けが、頼んだポート以外で開いたとき、橋の渡し先（127.0.0.1 のポート）を、そのポートへ向け直す。
+    // 外（相手・中継）から見た宛先は、変わらない。
+    void SetHostGamePort(uint16_t port);
     void SendReady();                                      // host: tell the opponent Revival is listening (repeat until the game connects)
     // Continue / quit between games. Sent as a READY ('Y') packet with a payload: the relay server already forwards those, and an older version ignores the payload.
     void SendHello(bool heard);                            // "this version can hold the result screen"; heard = the opponent's hello has arrived here

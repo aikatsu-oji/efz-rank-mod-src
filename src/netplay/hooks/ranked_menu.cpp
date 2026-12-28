@@ -361,6 +361,9 @@ void EnsureBridgeLocked();
 void TrySearchLocked()
 {
     if (g_pendingMode.empty() || g_session.View(NowMs()).phase != ranked::SessionPhase::Connected) { return; }
+    // 設定（6）・リプレイ選択（8）の画面では、探さない（成立しても、この2つの画面からは NETPLAY メニューへ戻れず、相手を待たせて中断になる）。
+    // 画面を出ると、保留しているモード（g_pendingMode）で、探し直す。
+    if (ranked::LeaveScreenStuck(static_cast<int>(netplay::bridge::frontend_return::CaptureFrontendContext().rawScreen))) { return; }
     // どの経路から来ても、橋（UDP）が無いまま探索を出さない。橋が無いまま探すと、成立したとき、橋が無くて中断される（no_bridge_or_endpoint）。
     // 試合の終了・中断のあと橋は壊してあるので、窓の開け閉めなど、BackgroundTick 以外の経路で探し直すと、ここに来る。
     if (g_bridge == nullptr)
@@ -479,6 +482,17 @@ void DriveMatchLocked()
         const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
         g_matchBusy = g_haveDeferredBegin || ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted || ph == ranked::SessionPhase::Starting;
         netplay::bridge::SetRankedMatchBusy(g_matchBusy.load() || netplay::ranked_match::Active());   // the NETPLAY menu may not start its own session meanwhile (refreshed every tick; expires by itself)
+    }
+    {
+        // 探している最中に、設定・リプレイ選択の画面へ移ったら、探すのをいったんやめる（出ると、TrySearchLocked が、同じモードで探し直す）。
+        const ranked::SessionView pv = g_session.View(NowMs());
+        if (pv.phase == ranked::SessionPhase::Queued && !g_haveDeferredBegin
+            && ranked::LeaveScreenStuck(static_cast<int>(fr::CaptureFrontendContext().rawScreen)))
+        {
+            mod::Log("ranked_menu: the game is on a settings / replay select screen - pausing the search (it resumes when you leave)");
+            g_pendingMode = pv.searchMode;
+            g_session.Cancel();
+        }
     }
     ranked::MatchStart ms;
     bool startNow = false;
@@ -4041,6 +4055,7 @@ void BackgroundTick()
     netplay::update_check::Start();      // once per launch (guarded inside): looks for a newer mod and installs it for the next start
     MaybeRestartForUpdate();
     MaybeQuietRefresh();
+    netplay::ranked_match::RestoreIniWhenIdle();   // 前回の対戦で書き換えた EfzRevival.ini の Port / Address が残っていたら戻す
     {
         // NETPLAY のロビー（LOBBY BROWSER）に入ったとき、設定（サーバー・トークン）を、まだ読んでいなければ、一度だけ読む（ランクのメニューを開かなくても、人数を知らせられるように）
         static bool s_lobbyFetchStarted = false;

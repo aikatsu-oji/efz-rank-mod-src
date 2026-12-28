@@ -30,6 +30,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include "ranked/ini_restore.h"
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
@@ -769,6 +770,16 @@ static void TestUdpBridge()
         CHECK(a.StartLocal(true, revivalPort, 0, &hostBridge, &err) && b.StartLocal(false, 0, 0, &guestBridge, &err));
         SendLoop(client, guestBridge, "via-relay", kGuestBridgeHost);
         CHECK(RecvStr(revival) == "via-relay");
+        {
+            // host のゲームが、別のポートで待ち受けた: 橋の渡し先を向け直すと、そちらへ届く（外の経路は、そのまま）
+            uint16_t otherPort = 0;
+            SOCKET other = TestSocket(&otherPort);
+            a.SetHostGamePort(otherPort);
+            SendLoop(client, guestBridge, "to-other-port", kGuestBridgeHost);
+            CHECK(RecvStr(other) == "to-other-port");
+            a.SetHostGamePort(revivalPort);
+            closesocket(other);
+        }
         // 「続ける／やめる」が、相手に届く（中継）。古い・重複した知らせでは、戻らない
         {
             auto peerIs = [](UdpBridge& br, int round, int choice) {
@@ -792,6 +803,16 @@ static void TestUdpBridge()
         UdpBridge c;
         CHECK(c.StartRemote(&err));
         CHECK(c.ConnectPeer(nullptr, serverAddr, "wrong-key", 600, true) == RouteKind::Failed);
+    }
+    {
+        // 長く探したあと（10 秒ごとの W に、サーバーが I を返し続ける）でも、中継の登録（K）を受け取れる。
+        // 以前は、読まれない I が受信の列（64 個）を埋めて、あとから来る A・K が捨てられ、直結も中継も必ず失敗した（link_failed_*）。
+        UdpBridge d;
+        std::string err;
+        CHECK(d.StartRemote(&err));
+        for (int i = 0; i < 80; ++i) { d.SendKeepalive(serverAddr); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(d.ConnectPeer(nullptr, serverAddr, "key-ok", 600, true) == RouteKind::Relay);
     }
     stopServer = true;
     serverThread.join();
@@ -929,6 +950,10 @@ void TestRankedGuard()
     // host listener on the wrong port: the detail carries the port (<= 40 chars, [a-z0-9_]); give up after 5 s, not before
     CHECK(HostPortMismatchDetail(10801) == "host_listener_port_mismatch_10801");
     CHECK(HostPortMismatchDetail(65535).size() <= 40);
+    // 自分のゲームの待ち受けが、別のポートで開いた: 採用の対象。ほかのプロセスのもの・同じポート・見えていないものは、対象外
+    CHECK(HostListenerOnOtherPort(true, true, 22223, 10800));
+    CHECK(!HostListenerOnOtherPort(true, false, 22223, 10800) && !HostListenerOnOtherPort(true, true, 10800, 10800));
+    CHECK(!HostListenerOnOtherPort(false, true, 22223, 10800) && !HostListenerOnOtherPort(true, true, 0, 10800));
     CHECK(!PortMismatchGivesUp(0) && !PortMismatchGivesUp(4999) && PortMismatchGivesUp(5000) && PortMismatchGivesUp(30000));
     // the rest (options, battle log, going back, editing a field, leaving) keeps working
     for (A a : {A::OpenBattleLog, A::OpenOptions, A::LeaveNetplay, A::BackToMain, A::HostEditPort, A::JoinEditAddress, A::JoinEditPort, A::NicknameEdit,
@@ -1194,8 +1219,66 @@ void TestModUpdater()
     RemoveDirectoryW(dir.c_str());
 }
 
+void TestIniRestore()
+{
+    namespace ir = ranked::ini_restore;
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring ini = std::wstring(tmp) + L"efz_ini_restore_test.ini";
+    const std::wstring side = std::wstring(tmp) + L"efz_ini_restore_test_side.ini";
+    auto reset = [&](const wchar_t* port, const wchar_t* addr) {
+        DeleteFileW(ini.c_str()); DeleteFileW(side.c_str());
+        WritePrivateProfileStringW(L"Network", L"Name", L"x", ini.c_str());
+        if (port) { WritePrivateProfileStringW(L"Network", L"Port", port, ini.c_str()); }
+        if (addr) { WritePrivateProfileStringW(L"Network", L"Address", addr, ini.c_str()); }
+    };
+    auto get = [&](const wchar_t* k) { return ir::ReadKey(ini, L"Network", k); };
+    auto set = [&](const wchar_t* k, const wchar_t* v) { WritePrivateProfileStringW(L"Network", k, v, ini.c_str()); };
+
+    // ゲスト: Port と Address を書き換えて、戻す
+    reset(L"10800", L"203.0.113.5");
+    CHECK(ir::Restore(ini, side) == 0);
+    CHECK(ir::Save(ini, side, L"10801", L"127.0.0.2"));
+    set(L"Port", L"10801"); set(L"Address", L"127.0.0.2");
+    CHECK(ir::Restore(ini, side) == 1);
+    CHECK(get(L"Port") == L"10800" && get(L"Address") == L"203.0.113.5");
+    CHECK(!ir::Pending(side));
+
+    // ホスト: Address には触らない
+    reset(L"22223", L"198.51.100.7");
+    CHECK(ir::Save(ini, side, L"10800", nullptr));
+    set(L"Port", L"10800");
+    CHECK(ir::Restore(ini, side) == 1);
+    CHECK(get(L"Port") == L"22223" && get(L"Address") == L"198.51.100.7");
+
+    // 鍵が無かったら、消して戻す
+    reset(nullptr, nullptr);
+    CHECK(ir::Save(ini, side, L"10801", L"127.0.0.2"));
+    set(L"Port", L"10801"); set(L"Address", L"127.0.0.2");
+    CHECK(ir::Restore(ini, side) == 1);
+    CHECK(get(L"Port") == ir::kNone && get(L"Address") == ir::kNone && get(L"Name") == L"x");
+
+    // 利用者がそのあいだに変えた値は、触らない
+    reset(L"10800", L"");
+    CHECK(ir::Save(ini, side, L"10801", L"127.0.0.2"));
+    set(L"Port", L"12345"); set(L"Address", L"127.0.0.2");
+    CHECK(ir::Restore(ini, side) == 1);
+    CHECK(get(L"Port") == L"12345" && get(L"Address") == L"");
+
+    // 戻す前にもう一度始まっても（異常終了のあとなど）、最初の値を覚えている
+    reset(L"10800", L"203.0.113.5");
+    CHECK(ir::Save(ini, side, L"10801", L"127.0.0.2"));
+    set(L"Port", L"10801"); set(L"Address", L"127.0.0.2");
+    CHECK(ir::Save(ini, side, L"10850", nullptr));
+    set(L"Port", L"10850");
+    CHECK(ir::Restore(ini, side) == 1);
+    CHECK(get(L"Port") == L"10800" && get(L"Address") == L"203.0.113.5");
+    DeleteFileW(ini.c_str()); DeleteFileW(side.c_str());
+}
+
 int main()
 {
+    TestIniRestore();
     TestJson();
     TestModUpdater();
     TestSessionStage4();

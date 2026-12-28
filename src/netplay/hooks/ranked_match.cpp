@@ -15,6 +15,8 @@
 #include "ranked/rank_api.h"
 #include "ranked/udp_bridge.h"
 #include "ranked/mod_updater.h"
+#include "ranked/ini_restore.h"
+#include "netplay/core/mod_settings.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -33,9 +35,17 @@ namespace
 using netplay::bridge::NetbridgePhase;
 using netplay::bridge::NetbridgeRole;
 
+// 試験用: ゲームに頼む待ち受けのポートだけを変える（橋と判定は 10800 のまま）。「ゲームが 10800 以外で待ち受けた」環境を、1台で作る。
+uint16_t HostStartPort();
 constexpr uint16_t kRevivalPort = 10800;   // host: the game listens here
 constexpr uint16_t kBridgePort = 10801;    // guest: the game connects here (our local bridge)
 constexpr int kPunchTimeoutMs = 5000;   // direct (hole-punch) attempt; relay after this. Was 12 s, which looked like a hang to the waiting guest
+uint16_t HostStartPort()
+{
+    const char* e = std::getenv("EFZ_RANK_TEST_HOST_START_PORT");
+    const int v = e != nullptr ? std::atoi(e) : 0;
+    return (v > 1024 && v < 65536) ? static_cast<uint16_t>(v) : kRevivalPort;
+}
 constexpr int kHostReadyWaitMs = 30000;
 constexpr int kHandshakeTimeoutMs = 90000;
 constexpr int kFinishWaitMs = 20000;
@@ -56,6 +66,7 @@ struct Driver
     uint32_t lastReadyTick = 0;
     uint32_t lastStatsTick = 0;       // 診断ログ: 1秒に1回
     uint32_t portMismatchTick = 0;    // host: 待ち受けが、ヘルパーのものなのに、10800 以外で開いているのが見え始めた時刻（0: 見えていない）
+    uint16_t portMismatchPort = 0;    // host: そのとき見えたポート
     uint32_t readyStartTick = 0;
     bool connectedEvent = false;
     bool abortEvent = false;
@@ -129,6 +140,7 @@ void ResetDriver()
     g.lastReadyTick = 0;
     g.lastStatsTick = 0;
     g.portMismatchTick = 0;
+    g.portMismatchPort = 0;
     g.readyStartTick = 0;
     g.connectedEvent = false;
     g.abortEvent = false;
@@ -593,6 +605,51 @@ Event Poll(std::string* abortReason, std::string* abortDetail)
     return Event::None;
 }
 
+// EfzRevival.ini の [Network] Port / Address を、対戦の前の値へ戻すための控え。
+void IniPaths(std::wstring* ini, std::wstring* side)
+{
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = exe;
+    const size_t sl = dir.find_last_of(L"\\/");
+    dir = (sl == std::wstring::npos) ? std::wstring() : dir.substr(0, sl + 1);
+    *ini = dir + L"EfzRevival.ini";
+    *side = dir + L"mods\\efz_rank_mod\\ini_backup.ini";
+}
+
+void SaveIniBeforeStart(bool host, unsigned port)
+{
+    std::wstring ini, side;
+    IniPaths(&ini, &side);
+    const std::wstring portText = std::to_wstring(port);
+    std::wstring addr;
+    for (const char* c = ranked::kGuestBridgeHost; *c != 0; ++c) { addr.push_back(static_cast<wchar_t>(*c)); }
+    const bool ok = ranked::ini_restore::Save(ini, side, portText.c_str(), host ? nullptr : addr.c_str());
+    mod::Log("ranked_match: ini backup saved=%d (role=%s port=%u)", ok ? 1 : 0, host ? "host" : "guest", port);
+}
+
+void RestoreIni(const char* when)
+{
+    std::wstring ini, side;
+    IniPaths(&ini, &side);
+    if (!ranked::ini_restore::Pending(side)) { return; }
+    const netplay::mod_settings::ScopedIniWriteLock lock;
+    if (!lock.Acquired()) { mod::Log("ranked_match: ini restore (%s) skipped - ini is busy, will retry", when); return; }
+    const int r = ranked::ini_restore::Restore(ini, side);
+    mod::Log("ranked_match: ini restore (%s) result=%d port now=%u", when, r,
+             static_cast<unsigned>(GetPrivateProfileIntW(L"Network", L"Port", 0, ini.c_str())));
+}
+
+// 前回の異常終了などで控えが残っていたら、対戦をしていない間に戻す（戻せるまで、数秒おきに試す）。
+// サーバーにつながっていなくても呼ばれる場所（毎フレーム）から呼ぶ。
+void RestoreIniWhenIdle()
+{
+    if (g.state != State::Idle && g.state != State::Done) { return; }
+    static uint32_t lastTry = 0;
+    const uint32_t t = GetTickCount();
+    if (lastTry == 0 || t - lastTry >= 3000) { lastTry = t == 0 ? 1 : t; RestoreIni("idle"); }
+}
+
 void Tick()
 {
     if (g.state == State::Idle || g.state == State::Done) { return; }
@@ -609,10 +666,11 @@ void Tick()
         if (r == 2) { RaiseAbort("self", g.linkDetail.empty() ? "link_failed" : g.linkDetail.c_str()); return; }
         g.startCallTick = now == 0 ? 1 : now;
         bool started = false;
+        SaveIniBeforeStart(host, host ? HostStartPort() : kBridgePort);
         {
             netplay::bridge::RankedStartScope ownStart;   // this is the ranked driver's own start (the guard refuses all others while a match is on)
             started = host
-                ? netplay::bridge::StartSession(NetbridgeRole::Host, kRevivalPort, "", g.params.nickname.c_str())
+                ? netplay::bridge::StartSession(NetbridgeRole::Host, HostStartPort(), "", g.params.nickname.c_str())
                 : netplay::bridge::StartSession(NetbridgeRole::Join, kBridgePort, ranked::kGuestBridgeHost, g.params.nickname.c_str());
         }
         if (!started)
@@ -642,25 +700,33 @@ void Tick()
                 return;
             }
         }
-        if (seen && obs.available && !listening && now - g.lastStatsTick >= 3000u)
+        if (seen && obs.available && !listening && !ranked::HostListenerOnOtherPort(obs.available, obs.processMatches, obs.port, kRevivalPort) && now - g.lastStatsTick >= 3000u)
         {
             g.lastStatsTick = now;
             mod::Log("ranked_match: a listener on port %u is not ours (expected %u) - ignoring it", static_cast<unsigned>(obs.port), static_cast<unsigned>(kRevivalPort));
         }
-        // The game's own helper (this start's process) is listening, but not on our port: waiting longer does not change that. Give up after 5 s.
-        if (seen && obs.available && !listening)
+        // The game's own helper (this start's process) is listening, but not on our port (e.g. 22223 instead of 10800). The listener itself works:
+        // once it has stayed on that port for 1 s, point our bridge at it and go on (the peer and the relay never see this port).
+        bool adopted = false;
+        if (seen && !listening && ranked::HostListenerOnOtherPort(obs.available, obs.processMatches, obs.port, kRevivalPort))
         {
-            if (g.portMismatchTick == 0) { g.portMismatchTick = now == 0 ? 1 : now; }
-            else if (ranked::PortMismatchGivesUp(now - g.portMismatchTick))
+            if (g.portMismatchTick == 0 || g.portMismatchPort != obs.port) { g.portMismatchTick = now == 0 ? 1 : now; g.portMismatchPort = obs.port; }
+            else if (now - g.portMismatchTick >= ranked::kOtherPortSettleMs && g.bridge != nullptr)
             {
-                mod::Log("ranked_match: the game listens on port %u, not on %u, for %lu ms - giving up this match at once", static_cast<unsigned>(obs.port),
-                         static_cast<unsigned>(kRevivalPort), static_cast<unsigned long>(now - g.portMismatchTick));
-                RaiseAbort("self", DescribeHostListenerTimeout(obs, now - g.stateTick).c_str());
-                return;
+                wchar_t exe[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                std::wstring ini(exe);
+                const size_t sl = ini.find_last_of(L"\\/");
+                ini = (sl == std::wstring::npos ? std::wstring() : ini.substr(0, sl + 1)) + L"EfzRevival.ini";
+                const UINT iniPort = GetPrivateProfileIntW(L"Network", L"Port", 0, ini.c_str());
+                mod::Log("ranked_match: the game listens on port %u, not on %u (EfzRevival.ini [Network] Port reads %u) - using that port for this match",
+                         static_cast<unsigned>(obs.port), static_cast<unsigned>(kRevivalPort), iniPort);
+                g.bridge->SetHostGamePort(obs.port);
+                adopted = true;
             }
         }
         else { g.portMismatchTick = 0; }
-        if (listening)
+        if (listening || adopted)
         {
             mod::Log("ranked_match: host game is listening");
             g.readyStartTick = now;
@@ -974,5 +1040,6 @@ void End(const char* why, bool cancelSession)
     {
         netplay::bridge::CancelSession("ranked_match_end");
     }
+    RestoreIni(why != nullptr ? why : "end");
 }
 }

@@ -446,8 +446,14 @@ void UdpBridge::WorkerMain()
                     else
                     {
                         std::lock_guard<std::mutex> lock(m_mutex);
-                        if (m_controls.size() < kMaxControlQueue) { m_controls.push_back({kind, payload, src}); }
-                        else { ++m_ctlQueueDrop; }
+                        // 誰も読まない種類（P。A はワーカーがその場で返す）は、列に入れない。列が一杯なら、古いものを捨てて、新しいものを入れる。
+                        // 以前は、新しいものを捨てていた: 探している間の W への返事（I。10 秒ごと）が 64 個たまると（約 11 分）、
+                        // あとから来る A・K がすべて捨てられ、直結も中継も必ず失敗した（link_failed_host / link_failed_guest）。
+                        if (kind != 'P')
+                        {
+                            if (m_controls.size() >= kMaxControlQueue) { m_controls.erase(m_controls.begin()); ++m_ctlQueueDrop; }
+                            m_controls.push_back({kind, payload, src});
+                        }
                         if (m_controls.size() > m_ctlQueueMax.load()) { m_ctlQueueMax = static_cast<uint32_t>(m_controls.size()); }
                         m_cv.notify_all();
                     }
@@ -574,6 +580,11 @@ RouteKind UdpBridge::ConnectPeer(const UdpAddr* peer, const UdpAddr& relayServer
     int punchTimeoutMs, bool forceRelay)
 {
     m_linkStartMs = NowMs();
+    {
+        // 接続を始める前に届いていた制御（探している間の I など）は、もう要らない。古い A・K を、今回の返事と取り違えないためにも、捨てる。
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_controls.clear();
+    }
     UdpAddr relayServer = relayServerIn;
     const bool relayResolved = ResolveHost(relayServerIn.host, &relayServer.host);   // m_remoteAddr must equal the packets' source (an IPv4 string)
     m_acceptPunch = (peer != nullptr && peer->valid() && !forceRelay);
@@ -641,6 +652,12 @@ bool UdpBridge::StartLocal(bool hostRole, uint16_t revivalPort, uint16_t bridgeP
     m_local = static_cast<uintptr_t>(s);   // 以降、ワーカーが、このソケットも見る
     if (bridgePortOut) { *bridgePortOut = bound; }
     return true;
+}
+
+void UdpBridge::SetHostGamePort(uint16_t port)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_learnLocal && m_localPeer.valid() && port != 0) { m_localPeer.port = port; }
 }
 
 bool UdpBridge::WaitReady(int timeoutMs)

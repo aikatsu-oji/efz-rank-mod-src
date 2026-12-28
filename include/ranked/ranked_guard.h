@@ -46,6 +46,15 @@ inline bool HostListenerIsOurs(bool available, bool processMatches, bool portMat
     return available && processMatches && portMatches && observedPort == ourPort;
 }
 
+// host の待ち受けが、自分のゲームのものなのに、頼んだポート以外で開いている（例: 10800 を頼んだのに 22223）。
+// 原因は環境しだい（未特定）だが、待ち受け自体は使える: 橋の渡し先を、見えたポートへ向け直して、そのまま進める。
+// 見えてから、この時間だけ同じポートで安定していたら、採用する。
+constexpr uint32_t kOtherPortSettleMs = 1000u;
+inline bool HostListenerOnOtherPort(bool available, bool processMatches, uint16_t observedPort, uint16_t ourPort)
+{
+    return available && processMatches && observedPort != 0 && observedPort != ourPort;
+}
+
 // 対戦が成立したとき、ゲームが、設定（6）・リプレイ選択（8）の画面にいるか。この2つは、「戻る」を頼んでも、NETPLAY メニューへ入る続きが回らず、
 // 20 秒待っても着けない（実機で再現: 2026-12-27）。待たずに、すぐ中断して、相手を待たせない。
 inline bool LeaveScreenStuck(int rawScreen)
