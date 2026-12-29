@@ -59,7 +59,8 @@ bool LoadRankConfig(RankConfig* out, bool dev, const std::wstring& directoryOver
     out->playerName = root.StringOr("player_name");
     out->token = root.StringOr("token");
     out->udpHost = root.StringOr("udp_host");
-    out->autoAccept = root.BoolOr("auto_accept", true);
+    // auto_accept は読まない: ランチャーは、本人が選んでいなくても false を書くので、引き継ぐと、MOD で成立に気づかず、時間切れになる。
+    // MOD での「承諾する前に確認」は、MOD の設定（mod_settings.json）だけで決める
     out->uploadReplays = root.BoolOr("upload_replays", false);
     const int udpPort = static_cast<int>(root.NumberOr("udp_port", 18081.0));
     out->udpPort = (udpPort > 0 && udpPort < 65536) ? udpPort : 18081;

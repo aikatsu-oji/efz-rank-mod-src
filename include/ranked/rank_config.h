@@ -14,7 +14,7 @@ struct RankConfig
     std::string token;            // 取り扱い注意
     std::string udpHost;          // UDP（STUN・中継）サーバー。省略時は serverUrl のホスト
     int udpPort = 18081;          // 省略時は本番の 18081（開発は config に 28081）
-    bool autoAccept = true;       // Concerto 版の設定（auto_accept）: 成立したら、確認せずに承諾
+    bool autoAccept = true;       // 成立したら、確認せずに承諾（MOD の既定。config.json の auto_accept は、ランチャーのもので、引き継がない）
     bool uploadReplays = false;   // Concerto 版の設定（upload_replays）: 試合のリプレイを送ることに同意
     bool registered() const { return !token.empty() && !playerName.empty(); }
 };

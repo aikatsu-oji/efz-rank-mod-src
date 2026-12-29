@@ -338,7 +338,7 @@ std::string g_lastNotice;
 uint64_t g_noticeUntilMs = 0;
 bool g_f2Down = false;
 bool g_tabDownDlg = false;
-bool g_offerOpened = false;     // 成立を知らせる細い帯の「Tab 確認する」を押して、確認のダイアログを開いたか（成立ごとに、false に戻す）
+ranked::OfferGate g_offerGate;  // 成立を知らせる細い帯 → 確認のダイアログ → 参加する／やめる（成立ごとに、帯に戻す）
 bool g_previewOpened = false;   // 見本（PreviewOffer）の、同じ状態
 bool g_upDown = false;
 bool g_downDown = false;
@@ -737,7 +737,7 @@ void TickFromGameLoop()
     {
         if (!g_mutex.try_lock()) { return; }
         startFetch = HandlePanelKeysLocked();
-        if (netplay::ranked_match::ResultHeld()) { HandleDialogKeysLocked(); }   // 「続ける／やめる」: 短く押したキーを、取りこぼさない
+        if (netplay::ranked_match::ResultHeld() || (!g_autoAccept && g_session.View(NowMs()).phase == ranked::SessionPhase::Found)) { HandleDialogKeysLocked(); }   // 「続ける／やめる」・成立の確認: 短く押したキーを、取りこぼさない
         g_mutex.unlock();
     }
     if (startFetch) { StartFetch(); }
@@ -1188,7 +1188,7 @@ void HandleDialogKeysLocked()
     {
         if (v.offer.matchId != g_dialogMatchId)
         {
-            g_dialogMatchId = v.offer.matchId; g_dialogSel = 0; g_offerOpened = false; g_offerFoundMs = NowMs();
+            g_dialogMatchId = v.offer.matchId; g_dialogSel = 0; g_offerGate.Reset(NowMs()); g_offerFoundMs = NowMs();
             mod::Log("ranked_menu: offer shown mode=%s role=%s withinMs=%d", v.offer.mode.c_str(), v.offer.role.c_str(), v.offer.acceptWithinMs);
             mod::Log("ranked_menu: offer state foreground=%d autoAccept=%d", fg ? 1 : 0, g_autoAccept ? 1 : 0);   // 時間切れの原因を調べるため
             if (!fg || !g_autoAccept) { NotifyOfferArrived(); }
@@ -1200,21 +1200,23 @@ void HandleDialogKeysLocked()
             g_session.Accept();
             return;
         }
-        if (!g_offerOpened)
+        // まず、細い帯で知らせる。Tab か決定で、確認のダイアログが開く。対戦画面（トレーニングなど）では、ゲームのメニュー用の入力が来ないので、
+        // この PC の 1P の A（LocalMenuKeys）も、決定として見る
+        bool lu = false, ld = false, lo = false;
+        netplay::key_ini::LocalMenuKeys(&lu, &ld, &lo);
+        const ranked::OfferGate::Act act = g_offerGate.Update(NowMs(), eTab || eF2, escDlg, ok || (fg && lo), no);
+        if (act == ranked::OfferGate::Act::Open) { mod::Log("ranked_menu: offer window opened by %s", eTab ? "tab" : "confirm"); return; }
+        if (!g_offerGate.Opened()) { return; }
+        if (g_offerGate.Ready() && (eUp || eDown)) { g_dialogSel = 1 - g_dialogSel; }
+        const bool yes = act == ranked::OfferGate::Act::Ok, refuse = act == ranked::OfferGate::Act::No;
+        if (yes && g_dialogSel == 0)
         {
-            // まず、細い帯で知らせる（「Tab 確認する」）。Tab で、確認のダイアログが開く。それまでは、ゲームの操作を止めない
-            if (eTab || eF2) { g_offerOpened = true; }
-            return;
-        }
-        if (eUp || eDown) { g_dialogSel = 1 - g_dialogSel; }
-        if (eF2 || (eOk && g_dialogSel == 0))
-        {
-            mod::Log("ranked_menu: offer ACCEPT by input f2=%d ok=%d sel=%d (key/game/pad ok=%d/%d/%d)", eF2 ? 1 : 0, eOk ? 1 : 0, g_dialogSel, key(VK_RETURN) || key('Z') ? 1 : 0, gi.ok ? 1 : 0, pad.a ? 1 : 0);
+            mod::Log("ranked_menu: offer ACCEPT by input ok=%d sel=%d (key/game/pad ok=%d/%d/%d)", yes ? 1 : 0, g_dialogSel, key(VK_RETURN) || key('Z') ? 1 : 0, gi.ok ? 1 : 0, pad.a ? 1 : 0);
             g_session.Accept();
         }
-        else if (eNo || (eOk && g_dialogSel == 1))
+        else if (refuse || (yes && g_dialogSel == 1))
         {
-            mod::Log("ranked_menu: offer DECLINE by input no=%d ok=%d sel=%d (key/game/pad no=%d/%d/%d)", eNo ? 1 : 0, eOk ? 1 : 0, g_dialogSel, key('X') ? 1 : 0, gi.no ? 1 : 0, pad.b ? 1 : 0);
+            mod::Log("ranked_menu: offer DECLINE by input no=%d ok=%d sel=%d (key/game/pad no=%d/%d/%d)", refuse ? 1 : 0, yes ? 1 : 0, g_dialogSel, key('X') ? 1 : 0, gi.no ? 1 : 0, pad.b ? 1 : 0);
             g_session.Decline();
         }
     }
@@ -2824,13 +2826,13 @@ void UpdateDialogLocked()
         d.countdown = v.acceptSecondsLeft < 0 ? 0 : v.acceptSecondsLeft;
         d.hint = netplay::i18n::Tr("Up/Down: select   Enter: confirm   Esc: cancel");
         d.urgent = true;
-        if (!g_autoAccept && !g_offerOpened)
+        if (!g_autoAccept && !g_offerGate.Opened())
         {
             // 成立の知らせ（SF6 と同じ）: 下の細い帯に「対戦相手が見つかりました！  Tab 確認する」。ゲームの操作は止めない
             d.banner = true;   // 細い帯は、urgent の描き方（暗い紫の帯＋数字）。ゲームの操作は止めない（下の g_inputBlocked）
             d.title = isRanked ? netplay::i18n::Tr("A ranked opponent was found!") : netplay::i18n::Tr("A free-match opponent was found!");
             d.detail.clear(); d.detailRank.clear();
-            d.hint = netplay::i18n::Tr("Tab: Confirm");
+            d.hint = netplay::i18n::Tr("Tab / OK button: Confirm");
         }
         if (g_autoAccept)   // 確認しない設定: 答えることは無いので、下の細い帯で知らせるだけ
         {
@@ -2894,7 +2896,7 @@ void UpdateDialogLocked()
         {
             d.banner = true;
             d.title = netplay::i18n::Tr(s_previewFree ? "A free-match opponent was found!" : "A ranked opponent was found!");
-            d.hint = netplay::i18n::Tr("Tab: Confirm");
+            d.hint = netplay::i18n::Tr("Tab / OK button: Confirm");
             d.countdown = 12 - static_cast<int>((now / 1000) % 12);
             d.buttonCount = 2;   // 帯の描き方（紫の帯＋数字）は、ボタンがある成立のダイアログの一種として扱う
             d.buttons[0] = netplay::i18n::Tr("Join the match");
@@ -3150,7 +3152,7 @@ void FetchWorker(unsigned generation, bool quiet)
             if (!g_settingsLoaded)
             {
                 g_settingsLoaded = true;
-                g_autoAccept = cfg.autoAccept;          // 初期値は Concerto 版の設定。mod 版で変えたものが、あれば、そちらが優先
+                g_autoAccept = cfg.autoAccept;          // 初期値は「確認せずに承諾」。mod 版で変えたものが、あれば、そちらが優先
                 g_uploadReplays = cfg.uploadReplays;
                 bool aa = g_autoAccept, ur = g_uploadReplays;
                 std::string ck;
@@ -5144,7 +5146,7 @@ std::string BuildFooterText(NetplayMenuAction selectedAction)
         if (v.phase == SessionPhase::Found)
         {
             char buf[96] = {};
-            std::snprintf(buf, sizeof(buf), "Match found: Tab to confirm (%d s left).", v.acceptSecondsLeft);
+            std::snprintf(buf, sizeof(buf), "Match found: Tab or OK button to confirm (%d s left).", v.acceptSecondsLeft);
             return buf;
         }
         if (v.phase == SessionPhase::Accepted)

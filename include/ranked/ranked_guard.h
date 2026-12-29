@@ -152,4 +152,43 @@ inline std::string HandshakeFailDetail(bool failedNow, const char* error, bool f
     }
     return detail;
 }
+
+// 成立の知らせ（「確認する」設定）の、帯 → 確認の窓 → 参加する／やめる の進み方。
+// 帯は、Tab のほか、決定ボタンでも開く（パッドには、Tab に当たるボタンが無いことがある）。
+// 決定で開いたときは、連打がそのまま「参加する」「やめる」にならないよう、ボタンが少しの間、離されてから、答えを受け付ける。
+class OfferGate
+{
+public:
+    enum class Act { None, Open, Ok, No };
+    static constexpr uint64_t kBannerGraceMs = 500;   // 帯が出た直後の決定は、直前の操作の続きとみなして、使わない
+    static constexpr uint64_t kQuietMs = 700;         // 決定で開いたあと、答えを受け付けるまでに、ボタンが離れている時間
+    void Reset(uint64_t nowMs)
+    {
+        m_shownMs = nowMs; m_quietMs = nowMs; m_opened = false; m_ready = false; m_ok = true; m_no = true;   // 押しっぱなしは、離すまで数えない
+    }
+    bool Opened() const { return m_opened; }
+    bool Ready() const { return m_ready; }
+    Act Update(uint64_t nowMs, bool tabEdge, bool escEdge, bool okDown, bool noDown)
+    {
+        const bool okEdge = okDown && !m_ok, noEdge = noDown && !m_no;
+        m_ok = okDown; m_no = noDown;
+        if (!m_opened)
+        {
+            if (tabEdge) { m_opened = true; m_ready = true; return Act::Open; }
+            if (okEdge && nowMs - m_shownMs >= kBannerGraceMs) { m_opened = true; m_quietMs = nowMs; return Act::Open; }
+            return Act::None;
+        }
+        if (escEdge) { return Act::No; }   // Esc は、連打で押すキーではない
+        if (!m_ready)
+        {
+            if (okDown || noDown) { m_quietMs = nowMs; }
+            else if (nowMs - m_quietMs >= kQuietMs) { m_ready = true; }
+            return Act::None;
+        }
+        return okEdge ? Act::Ok : (noEdge ? Act::No : Act::None);
+    }
+private:
+    uint64_t m_shownMs = 0, m_quietMs = 0;
+    bool m_opened = false, m_ready = false, m_ok = true, m_no = true;
+};
 }

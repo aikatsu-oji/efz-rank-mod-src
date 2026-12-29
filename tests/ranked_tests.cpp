@@ -252,7 +252,7 @@ static void TestConfig()
     CHECK(LoadRankConfig(&c, false, dir) && c.loaded && c.serverUrl == "https://prod.example" && c.registered() && c.token == "tok_abc-1.2");
     CHECK(c.uploadReplays && c.autoAccept);                                    // 初期値は、Concerto 版の設定（config.json）から。auto_accept が書いていなければ、承諾する（既定は ON）
     write(L"config.json", "{\"server_url\":\"https://prod.example/\",\"player_name\":\"x\",\"token\":\"t\",\"auto_accept\":false}");
-    CHECK(LoadRankConfig(&c, false, dir) && !c.autoAccept);                    // 書いてあれば、そのとおり（確認する）
+    CHECK(LoadRankConfig(&c, false, dir) && c.autoAccept);                     // ランチャーは、選んでいなくても false を書く。引き継ぐと、Tab を押すまで承諾されず、時間切れになる: 見ない
     write(L"config.json", "{\"server_url\":\"https://prod.example/\",\"player_name\":\"\xE3\x83\x86\",\"token\":\"tok_abc-1.2\",\"upload_replays\":true}");
     CHECK(LoadRankConfig(&c, true, dir) && c.loaded && !c.registered());
     // mod 版だけの設定（config.json には書かない）
@@ -1533,8 +1533,54 @@ void TestIniRestore()
     DeleteFileW(ini.c_str()); DeleteFileW(side.c_str());
 }
 
+void TestOfferGate()
+{
+    using A = OfferGate::Act;
+    OfferGate g;
+    // Tab は、これまでどおり: すぐ開いて、すぐ答えられる
+    g.Reset(1000);
+    CHECK(g.Update(1010, true, false, false, false) == A::Open && g.Opened() && g.Ready());
+    CHECK(g.Update(1020, false, false, true, false) == A::Ok);
+    g.Reset(1000);
+    (void)g.Update(1010, true, false, false, false);
+    CHECK(g.Update(1020, false, false, false, true) == A::No);
+    // 決定でも開く。離して少したつまでは、答えにならない
+    g.Reset(1000);
+    CHECK(g.Update(1100, false, false, false, false) == A::None);
+    CHECK(g.Update(1600, false, false, true, false) == A::Open && g.Opened() && !g.Ready());
+    CHECK(g.Update(1700, false, false, false, false) == A::None);
+    CHECK(g.Update(1800, false, false, true, false) == A::None);
+    CHECK(g.Update(1850, false, false, false, false) == A::None);
+    CHECK(g.Update(2450, false, false, false, false) == A::None && !g.Ready());   // 連打の、短い途切れでは、受け付けない
+    CHECK(g.Update(2510, false, false, false, false) == A::None && g.Ready());
+    CHECK(g.Update(2600, false, false, true, false) == A::Ok);
+    // 帯が出る前から押しっぱなし・出た直後の決定では、開かない
+    g.Reset(1000);
+    CHECK(g.Update(1700, false, false, true, false) == A::None && !g.Opened());
+    g.Reset(1000);
+    (void)g.Update(1010, false, false, false, false);
+    CHECK(g.Update(1200, false, false, true, false) == A::None && !g.Opened());
+    // 取り消しのボタンだけでは、開きも、辞退もしない
+    CHECK(g.Update(1700, false, false, false, true) == A::None && !g.Opened());
+    // 連打（0.2 秒ごとに、決定と取り消し）では、参加にも辞退にもならない
+    g.Reset(0);
+    int opens = 0, answers = 0;
+    for (uint64_t t = 10; t < 15000; t += 10)
+    {
+        const A a = g.Update(t, false, false, t % 200 < 80, t % 200 >= 100 && t % 200 < 160);
+        if (a == A::Open) { ++opens; }
+        else if (a != A::None) { ++answers; }
+    }
+    CHECK(opens == 1 && answers == 0);
+    CHECK(g.Update(15010, false, true, false, false) == A::No);   // Esc は、いつでも取り消し
+    // 次の成立では、帯から
+    g.Reset(20000);
+    CHECK(!g.Opened() && !g.Ready());
+}
+
 int main()
 {
+    TestOfferGate();
     TestIniRestore();
     TestJson();
     TestModUpdater();
