@@ -111,7 +111,8 @@ const netplay::menu::NetplayMenuSpec* GetMenuSpec();
 void ResetState();
 bool EnterMenu();
 void LeaveMenu();
-bool ShutdownRenderOverlay();
+bool ShutdownRenderOverlay();                       // only when the DLL is unloaded: really removes the hooks
+bool SuspendRenderOverlayForOnlineSimulation();     // online match starts: the hooks stay installed but pass through until EnsureGameplayOverlayHook
 bool EnsureGameplayOverlayHook();
 // Draws one frame by ourselves (clear + EndScene, which draws our overlay + Present) when the battle update is held still for the menu. Returns false if no device is known yet.
 bool WaitForGameDevice(uint32_t screenContext, uint32_t waitMs);   // 描画装置が失われていたら、作り直しを促して待つ。使えるなら true

@@ -305,6 +305,7 @@ private:
     DWORD m_lastStatusResponseLogTick = 0;
 };
 
-std::string HttpGetViaWinInet(const std::string& url, DWORD connectTimeoutMs, DWORD receiveTimeoutMs);
+// cancelled (optional) is asked between two reads: true gives the download up and returns "".
+std::string HttpGetViaWinInet(const std::string& url, DWORD connectTimeoutMs, DWORD receiveTimeoutMs, bool (*cancelled)() = nullptr);
 
 }

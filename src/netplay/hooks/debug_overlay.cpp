@@ -1,5 +1,6 @@
 #include "mod_version.h"
 #include <cmath>
+#include "netplay/core/wndproc_chain.h"
 #include "netplay/hooks/debug_overlay.h"
 #include "compat/overlay_reset_api.h"
 #include "compat/overlay_context_scope.h"
@@ -49,6 +50,7 @@ EfzOverlayResetGate g_resetGate;
 IDirect3DDevice9* g_device = nullptr;
 HWND g_hwnd = nullptr;
 WNDPROC g_prevWndProc = nullptr;
+HWND g_chainedHwnd = nullptr;   // g_prevWndProc を覚えた窓
 bool g_panelOpen = false;
 
 HRESULT ResetGateResult(EfzOverlayResetGate::Result result) {
@@ -1029,8 +1031,7 @@ bool EnsureInited(IDirect3DDevice9* device)
     }
 
     // Install before the netplay menu's wndproc hook so that hook chains correctly.
-    g_prevWndProc = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DebugWndProc)));
+    g_prevWndProc = netplay::wndproc_chain::Attach(hwnd, &DebugWndProc, g_prevWndProc, &g_chainedHwnd);
 
     g_hwnd = hwnd;
     g_device = device;

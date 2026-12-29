@@ -4393,7 +4393,7 @@ void BackgroundTick()
 {
     g_lastBackgroundTickMs = NowMs();
     EnsureInputHook();   // 入力のフック（パッド→キーの足し合わせ）は、つながっていなくても、起動直後から入れる。以前は、接続したあと（または別の経路の呼び出し）まで、入らなかった
-    netplay::update_check::Start();      // once per launch (guarded inside): looks for a newer mod and installs it for the next start
+    netplay::update_check::Tick(!TrialAllowed());      // looks for a newer mod now and then (not from the moment a match is found until it is over) and installs it for the next start
     MaybeRestartForUpdate();
     ResumeSearchAfterRestart();
     MaybeQuietRefresh();

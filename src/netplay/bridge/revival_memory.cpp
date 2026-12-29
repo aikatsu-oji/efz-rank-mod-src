@@ -7882,10 +7882,13 @@ static int __fastcall OurPerFrameTickHook(void* exeThis, void*)
     if (netplay::ranked_menu::PreviewFreezeHold()) { return 0; }
     // Ranked result screen: keep it until the player presses "quit", also after the opponent has left. The native tick is not run
     // (the session is dead) and the teardown is not started; ranked_menu draws the kept frame and reads the input itself.
+    // Nothing is logged before the native tick: the hold is only counted here and reported once, after the tick that follows its release.
+    static uint32_t s_heldFrames = 0;
+    bool holdReleased = false;
+    bool holdReturnPending = false;
     if (g_localRoleFlag == kLocalRoleOnline && (PeerGoneSignalPendingForHold() || netplay::ranked_menu::SoloFreezeWanted() || g_resultHoldWasActive) && netplay::ranked_menu::HoldResultAfterPeerGone())
     {
-        static uint32_t s_heldFrames = 0;
-        if ((s_heldFrames++ % 600u) == 0u) { mod::Log("TICK_HOOK: result screen held (frames=%u peerGone=%d)", s_heldFrames, PeerGoneSignalPendingForHold() ? 1 : 0); }
+        ++s_heldFrames;
         g_resultHoldWasActive = true;
         return 0;
     }
@@ -7895,7 +7898,8 @@ static int __fastcall OurPerFrameTickHook(void* exeThis, void*)
         // with an opponent that has gone silent without any signal, the native tick would wait for its input.
         g_resultHoldWasActive = false;
         for (int i = 0; i < 5 && netplay::ranked_menu::ExitRecoveryPending(); ++i) { netplay::ranked_menu::PostFrameTick(); }
-        mod::Log("TICK_HOOK: result screen hold released (return pending=%d)", netplay::ranked_menu::ExitRecoveryPending() ? 1 : 0);
+        holdReleased = true;
+        holdReturnPending = netplay::ranked_menu::ExitRecoveryPending();
     }
     // Determinism boundary: the native tick dispatches first, exactly once.
     ++g_frameTick;
@@ -7960,6 +7964,11 @@ static int __fastcall OurPerFrameTickHook(void* exeThis, void*)
     {
         NormalizeRevivalFpuStateCachedAtNativeEntry();
         result = RunPerFrameTickDispatch(exeThis);
+    }
+    if (holdReleased)
+    {
+        mod::Log("TICK_HOOK: result screen hold released (held frames=%u return pending=%d)", s_heldFrames, holdReturnPending ? 1 : 0);
+        s_heldFrames = 0;
     }
 
     if (g_launchDisposition

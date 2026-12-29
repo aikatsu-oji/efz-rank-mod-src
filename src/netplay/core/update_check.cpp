@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -15,6 +16,7 @@
 #include "netplay/core/tls_http_client.h"
 #include "netplay/core/version_compare.h"
 #include "ranked/mod_updater.h"
+#include "ranked/update_schedule.h"
 
 namespace ranked
 {
@@ -50,7 +52,10 @@ struct ScopedLock
     Lock& m_l;
 };
 
-volatile LONG g_started = 0;
+using ranked::updateschedule::Result;
+ranked::updateschedule::Schedule g_schedule;      // guarded by g_lock
+std::atomic<bool> g_busy{false};      // a match is being connected or played: a download under way is given up
+bool IsBusy() { return g_busy.load(); }
 enum class ReleaseAvailability { NoNewerRelease, NewerAcknowledged, NewerAvailable };
 std::atomic<ReleaseAvailability> g_availability{ReleaseAvailability::NoNewerRelease};
 std::string g_latest;                 // guarded by g_lock
@@ -170,16 +175,30 @@ std::wstring ModulePathW()
 // WinINet follows the redirect GitHub uses for downloads; the embedded TLS client is the fallback for the small JSON.
 bool FetchUrl(const std::string& url, std::string* body)
 {
-    *body = netplay::lobby::HttpGetViaWinInet(url, kConnectTimeoutMs, 30000);
+    body->clear();
+    if (IsBusy()) { return false; }
+    *body = netplay::lobby::HttpGetViaWinInet(url, kConnectTimeoutMs, 30000, &IsBusy);
     if (!body->empty())
     {
         return true;
     }
+    if (IsBusy()) { return false; }
     std::string error;
     return netplay::tls::HttpGet(url, true, kConnectTimeoutMs, kReceiveTimeoutMs, body, &error) && !body->empty();
 }
 
-DWORD WINAPI WorkerThreadProc(LPVOID)
+// The clock of the schedule. Dev setup only: EFZ_RANK_UPDATE_SPEED=360 makes an hour pass in 10 seconds.
+uint32_t ScheduleNow()
+{
+    static const uint32_t s_speed = [] {
+        const char* env = ranked::UseDevConfig() ? std::getenv("EFZ_RANK_UPDATE_SPEED") : nullptr;
+        const int n = env != nullptr ? std::atoi(env) : 1;
+        return n > 1 ? static_cast<uint32_t>(n) : 1u;
+    }();
+    return static_cast<uint32_t>(GetTickCount()) * s_speed;
+}
+
+Result CheckOnce()
 {
     // Only for the dev setup: point the check at a local folder/server so the update can be tried without a real release.
     std::string overrideBase;
@@ -194,19 +213,20 @@ DWORD WINAPI WorkerThreadProc(LPVOID)
     std::string error;
     if (!ranked::modupdate::Check(FetchUrl, netplay::build_info::kVersion, overrideBase, &isNewer, &release, &error))
     {
+        if (IsBusy()) { mod::Log("UpdateCheck: a match began - put off"); return Result::Postponed; }
         mod::Log("UpdateCheck: fetch failed (%s)", error.c_str());
-        return 0;
+        return Result::CheckFailed;
     }
     if (!isNewer)
     {
         mod::Log("UpdateCheck: up to date (running %s)", netplay::build_info::kVersion);
-        return 0;
+        return Result::UpToDate;
     }
     const std::string tag = NormalizeTag(release.version);
     if (!IsSafeTag(tag))
     {
         mod::Log("UpdateCheck: ignoring unexpected version format");
-        return 0;
+        return Result::UpToDate;
     }
     bool newer = false;
     bool available = false;
@@ -225,45 +245,43 @@ DWORD WINAPI WorkerThreadProc(LPVOID)
     if (!newer || !netplay::mod_settings::IsAutoUpdateEnabled())
     {
         if (newer) { mod::Log("UpdateCheck: AutoUpdate=0; not downloading"); }
-        return 0;
+        return Result::UpToDate;
     }
     const std::wstring dllPath = ModulePathW();
     if (dllPath.empty())
     {
         mod::Log("UpdateCheck: cannot find the DLL path; not downloading");
-        return 0;
+        return Result::InstallFailed;
     }
     if (!ranked::modupdate::Install(FetchUrl, release, dllPath, &error))
     {
+        if (IsBusy()) { mod::Log("UpdateCheck: a match began - the download of %s is put off", tag.c_str()); return Result::Postponed; }
         mod::Log("UpdateCheck: install failed (%s)", error.c_str());
-        return 0;
+        return Result::InstallFailed;
     }
     {
         ScopedLock guard(g_lock);
         g_installed = tag;
     }
     mod::Log("UpdateCheck: installed %s; it takes effect the next time the game starts", tag.c_str());
-    return 0;
-}
+    return Result::Installed;
 }
 
-void Start()
+void FinishCheck(Result result)
 {
-    if (InterlockedCompareExchange(&g_started, 1, 0) != 0)
-    {
-        return;
-    }
-    if (netplay::build_info::IsTestBuild())
-    {
-        // A test build must not be replaced by a public release (the two were mixed up more than once). The version comparison is untouched.
-        mod::Log("UpdateCheck: TEST BUILD (%s, running %s) - not checking and never replaced by a release", netplay::build_info::BuildLabel(), netplay::build_info::kVersion);
-        return;
-    }
-    if (!netplay::mod_settings::IsUpdateCheckEnabled())
-    {
-        mod::Log("UpdateCheck: disabled (CheckForUpdates=0)");
-        return;
-    }
+    ScopedLock guard(g_lock);
+    g_schedule.Finish(result, ScheduleNow());
+}
+
+DWORD WINAPI WorkerThreadProc(LPVOID)
+{
+    FinishCheck(CheckOnce());
+    return 0;
+}
+
+// Once per run, before the first check.
+void PrepareFirstCheck()
+{
     {
         ScopedLock guard(g_lock);
         g_acknowledged = ReadAcknowledgedFromDisk();
@@ -273,11 +291,39 @@ void Start()
     {
         ranked::modupdate::CleanupLeftovers(dllPath);      // the ".old" left by the previous update
     }
+}
+}
+
+void Tick(bool busy)
+{
+    g_busy = busy;
+    {
+        ScopedLock guard(g_lock);
+        if (!g_schedule.TryStart(ScheduleNow(), busy)) { return; }
+    }
+    if (netplay::build_info::IsTestBuild())
+    {
+        // A test build must not be replaced by a public release (the two were mixed up more than once). The version comparison is untouched.
+        mod::Log("UpdateCheck: TEST BUILD (%s, running %s) - not checking and never replaced by a release", netplay::build_info::BuildLabel(), netplay::build_info::kVersion);
+        ScopedLock guard(g_lock);
+        g_schedule.done = true;
+        g_schedule.running = false;
+        return;
+    }
+    if (!netplay::mod_settings::IsUpdateCheckEnabled())
+    {
+        mod::Log("UpdateCheck: disabled (CheckForUpdates=0)");
+        FinishCheck(Result::UpToDate);
+        return;
+    }
+    static bool s_prepared = false;      // only one check runs at a time, so this needs no lock
+    if (!s_prepared) { s_prepared = true; PrepareFirstCheck(); }
     HANDLE thread = CreateThread(nullptr, 0, WorkerThreadProc, nullptr, 0, nullptr);
     if (thread == nullptr)
     {
         mod::Log("UpdateCheck: worker thread creation failed (%lu)",
                  static_cast<unsigned long>(GetLastError()));
+        FinishCheck(Result::CheckFailed);
         return;
     }
     CloseHandle(thread);

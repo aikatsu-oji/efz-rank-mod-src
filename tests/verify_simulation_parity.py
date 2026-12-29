@@ -381,12 +381,16 @@ for required in (
     "RemoveNetplayWindowHook()",
     "InstallNetplayWindowHook(screenContext)",
     "debug_overlay::SuspendForOnlineSimulation()",
-    "ShutdownRenderOverlay()",
+    "SuspendRenderOverlayForOnlineSimulation()",
     "SuspendUpdateHooksForOnlineSimulation()",
     "windowOk && imguiOk && renderOk && frontendOk",
 ):
     if required not in suspend_ui:
         fail(f"online handoff does not verify teardown component: {required}")
+# Removing and re-installing the EndScene hook around a match can form an endless loop with another mod hooked on the same
+# function (overlay_chain_tests): the handoff keeps the hook installed and only puts it to sleep.
+if "ShutdownRenderOverlay()" in suspend_ui:
+    fail("online handoff removes the EndScene hook instead of suspending it")
 simulation_latch_at = suspend_ui.find(
     "g_onlineSimulationUiSuspended.store(")
 success_return_at = suspend_ui.find("return true;", simulation_latch_at)

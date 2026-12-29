@@ -80,6 +80,7 @@ void EmergencyShutdown() {}
 namespace netplay::bridge::takeover
 {
 revival_launch::LaunchDisposition g_launchDisposition = {};
+volatile LONG g_revivalExitIntercepted = 0;
 int g_localRoleFlag = 0;
 int g_netplayRole = 0;
 DWORD g_revivalProcessId = 0;

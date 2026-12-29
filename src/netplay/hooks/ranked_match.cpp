@@ -1,4 +1,5 @@
 #include "netplay/core/panel_hotkey.h"
+#include "netplay/core/self_image.h"
 #include "netplay/core/ranked_match.h"
 
 #include "logger.h"
@@ -311,11 +312,9 @@ void ComputeSelfBuild()
     if (g_selfBuildReady.load()) { return; }
     std::string tag;
     HMODULE self = nullptr;
-    wchar_t path[MAX_PATH] = {};
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ComputeSelfBuild), &self)
-        && GetModuleFileNameW(self, path, MAX_PATH) > 0)
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&ComputeSelfBuild), &self))
     {
-        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE f = netplay::self_image::OpenRunningFile(self, nullptr);   // 更新でファイルが入れ替わっていても、動いている版のほう
         if (f != INVALID_HANDLE_VALUE)
         {
             std::string data;

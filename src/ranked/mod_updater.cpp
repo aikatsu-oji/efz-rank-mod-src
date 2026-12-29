@@ -135,7 +135,15 @@ bool SwapFiles(const std::wstring& dllPath, const std::string& newBytes, std::st
         return fail("incomplete write");
     }
     DeleteFileW(oldPath.c_str());      // 前回の残り（無ければ、何もしない）
-    if (!MoveFileExW(dllPath.c_str(), oldPath.c_str(), 0))
+    // 対戦の開始で、補助プロセスがこの DLL を読んでいる間は、動かせない（self_image.h）。読み終わるまで待つ（読み込みの上限は 10 秒）
+    BOOL moved = FALSE;
+    for (int i = 0; i < 150; ++i)
+    {
+        moved = MoveFileExW(dllPath.c_str(), oldPath.c_str(), 0);
+        if (moved || GetLastError() != ERROR_SHARING_VIOLATION) { break; }
+        Sleep(100);
+    }
+    if (!moved)
     {
         DeleteFileW(newPath.c_str());
         return fail("cannot move the running DLL aside");

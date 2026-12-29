@@ -20,7 +20,6 @@
 #include "netplay/core/ranked_menu.h"
 #include "ranked/ranked_guard.h"
 #include "netplay/core/connection_check.h"
-#include "netplay/core/update_check.h"
 #include "netplay/hooks/debug_overlay.h"
 
 #include "logger.h"
@@ -4542,7 +4541,7 @@ static bool SuspendUiHooksForOnlineSimulation(
     const bool windowRemoved = RemoveNetplayWindowHook();
     const bool imguiOk =
         netplay::debug_overlay::SuspendForOnlineSimulation();
-    const bool renderOk = netplay::battle_log::ShutdownRenderOverlay();
+    const bool renderOk = netplay::battle_log::SuspendRenderOverlayForOnlineSimulation();
     bool windowOk = windowRemoved;
 #if !defined(EFZ_NATIVE_TICK_PASSTHROUGH)
     if (windowRemoved && imguiOk && renderOk && frontendOk)
@@ -4856,7 +4855,6 @@ void EnterNetplayMenu(uint32_t screenContext, bool skipFadeOut)
 
     g_netplayMenuState.active = true;
     EnsureLocalNetworkCapabilityScanScheduled("enter_netplay_menu");
-    netplay::update_check::Start();
     g_netplayMenuState.bgmActive = true;
     g_netplayMenuState.menuId = returnToLobby ? NetplayMenuId::Lobby : NetplayMenuId::Main;
     g_netplayMenuState.mainSelection = 0;

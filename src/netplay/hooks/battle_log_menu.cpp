@@ -5,6 +5,7 @@
 #include "logger.h"
 #include "netplay/assets/assets.h"
 #include "netplay/core/constants.h"
+#include "netplay/core/draw_hook.h"
 #include "netplay/core/i18n.h"
 #include "netplay/core/ranked_match.h"
 #include "netplay/bridge/frontend_return.h"
@@ -410,11 +411,10 @@ struct D3dOverlayState
     bool firstGetPresentParametersFailureLogged = false;
     bool netplayMenuObserved = false;
     uint32_t targetTraceLogsRemaining = 24;
-    void* endSceneTarget = nullptr;
-    EndSceneFn originalEndScene = nullptr;
-    void* resetTarget = nullptr;
+    netplay::draw_hook::Slot endScene;
+    // Reset の入り口は 2 つまで: [0] = 仮の装置の表から取ったもの、[1] = ゲームの装置の表が別の入り口を指していたとき（EnsureLiveResetHook）
+    netplay::draw_hook::Slot reset[2];
     bool liveResetChecked = false;
-    ResetFn originalReset = nullptr;
     IDirect3DDevice9* textureDevice = nullptr;
 };
 
@@ -2609,7 +2609,7 @@ void TestLoseDevice(LPDIRECT3DDEVICE9 device, const char* where)
     {
         chain->Release(); chain = nullptr;
         (void)device->CreateOffscreenPlainSurface(16, 16, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &held, nullptr);
-        const ResetFn direct = g_d3dOverlay.originalReset;   // こちらのフックを通さない（重ねの描画の資源を持ったままにする）
+        const ResetFn direct = reinterpret_cast<ResetFn>(g_d3dOverlay.reset[g_d3dOverlay.reset[1].Installed() ? 1 : 0].original);   // こちらのフックを通さない（重ねの描画の資源を持ったままにする）
         hr = direct != nullptr ? direct(device, &pp) : device->Reset(&pp);
     }
     if (chain != nullptr) { chain->Release(); }
@@ -2732,7 +2732,21 @@ void EnsureLiveResetHook(LPDIRECT3DDEVICE9 device);
 
 HRESULT WINAPI HookedBattleLogEndScene(LPDIRECT3DDEVICE9 device)
 {
+    static int s_depth = 0;
+    const netplay::draw_hook::Reentry entry(&s_depth);
     g_lastGameDevice = device;
+    const EndSceneFn original = reinterpret_cast<EndSceneFn>(g_d3dOverlay.endScene.original);
+    if (g_d3dOverlay.endScene.Idle() || entry.Nested())
+    {
+        // 通信対戦中（休んでいる）: 何もせずに、元の処理へ渡す。入り直し: ほかの MOD と輪になっていても、描くのは 1 回だけにして、途中で打ち切る
+        if (entry.Looping())
+        {
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; mod::Log("overlay hook: EndScene is chained in a loop with another module - stopped at depth %d", s_depth); }
+            return D3D_OK;
+        }
+        return original != nullptr ? original(device) : D3D_OK;
+    }
     EnsureLiveResetHook(device);
     if (!g_d3dOverlay.endSceneObserved)
     {
@@ -2759,19 +2773,21 @@ HRESULT WINAPI HookedBattleLogEndScene(LPDIRECT3DDEVICE9 device)
         netplay::debug_overlay::Render(device);
     }
 
-    if (g_d3dOverlay.originalEndScene == nullptr)
-    {
-        return D3D_OK;
-    }
-    return g_d3dOverlay.originalEndScene(device);
+    return original != nullptr ? original(device) : D3D_OK;
 }
 
 // デバイスの Reset（窓と全画面の切り替え、窓の大きさの変更）。重ねの描画が持つバッファを、先に放す。
 // 放さないと Reset が失敗して、画面が白いままになる。
-HRESULT WINAPI HookedBattleLogReset(LPDIRECT3DDEVICE9 device, D3DPRESENT_PARAMETERS* params)
+HRESULT HandleReset(int which, LPDIRECT3DDEVICE9 device, D3DPRESENT_PARAMETERS* params)
 {
+    const ResetFn original = reinterpret_cast<ResetFn>(g_d3dOverlay.reset[which].original);
+    static int s_depth = 0;
+    const netplay::draw_hook::Reentry entry(&s_depth);
+    if (entry.Nested())   // 2 つの入り口が続けて呼ばれる装置がある: バッファは、外側ですでに放している
+    {
+        return original != nullptr && !entry.Looping() ? original(device, params) : D3DERR_INVALIDCALL;
+    }
     const bool released = device != nullptr && netplay::debug_overlay::ReleaseDeviceObjectsBeforeReset(device);
-    const ResetFn original = g_d3dOverlay.originalReset;
     const HRESULT hr = original != nullptr ? original(device, params) : D3DERR_INVALIDCALL;
     static unsigned s_count = 0;
     ++s_count;
@@ -2784,33 +2800,35 @@ HRESULT WINAPI HookedBattleLogReset(LPDIRECT3DDEVICE9 device, D3DPRESENT_PARAMET
     }
     return hr;
 }
+HRESULT WINAPI HookedReset(LPDIRECT3DDEVICE9 device, D3DPRESENT_PARAMETERS* params) { return HandleReset(0, device, params); }
+HRESULT WINAPI HookedLiveReset(LPDIRECT3DDEVICE9 device, D3DPRESENT_PARAMETERS* params) { return HandleReset(1, device, params); }
 
 // Reset の入り口は、仮に作った装置の表から取っている。ゲームの装置の表と違うことがあり、そのときはフックが呼ばれない
-// （2026-12-28 のログでは、EndScene と別のモジュールを指していた）。ゲームの装置の入り口へ付け替える。
+// （2026-12-28 のログでは、EndScene と別のモジュールを指していた）。ゲームの装置の入り口にも入れる。前の入り口は、外さない（draw_hook.h）。
 void EnsureLiveResetHook(LPDIRECT3DDEVICE9 device)
 {
     if (device == nullptr || g_d3dOverlay.liveResetChecked) { return; }
     g_d3dOverlay.liveResetChecked = true;
     void* const live = (*reinterpret_cast<void***>(device))[16];
-    if (live == nullptr || live == g_d3dOverlay.resetTarget) { return; }
-    ResetFn original = nullptr;
-    MH_STATUS status = MH_CreateHook(live, reinterpret_cast<LPVOID>(&HookedBattleLogReset), reinterpret_cast<LPVOID*>(&original));
-    if (status == MH_OK)
+    if (live == nullptr || live == g_d3dOverlay.reset[0].target || live == g_d3dOverlay.reset[1].target) { return; }
+    if (g_d3dOverlay.reset[1].Installed())
     {
-        void* const old = g_d3dOverlay.resetTarget;
-        if (old != nullptr) { (void)MH_DisableHook(old); (void)MH_RemoveHook(old); }
-        g_d3dOverlay.originalReset = original;
-        g_d3dOverlay.resetTarget = live;
-        status = MH_EnableHook(live);
-        if (status != MH_OK) { (void)MH_RemoveHook(live); g_d3dOverlay.resetTarget = nullptr; g_d3dOverlay.originalReset = nullptr; }
+        mod::Log("overlay reset: the game's device has yet another Reset entry %p - not hooked", live);
+        return;
     }
-    mod::Log("overlay reset: the game's device has another Reset entry %p - hook moved, status=%d", live, static_cast<int>(status));
+    const MH_STATUS status = netplay::draw_hook::Install(g_d3dOverlay.reset[1], live, reinterpret_cast<void*>(&HookedLiveReset));
+    mod::Log("overlay reset: the game's device has another Reset entry %p - hook added, status=%d", live, static_cast<int>(status));
 }
 
 bool EnsureD3d9OverlayHookInstalled()
 {
     if (g_d3dOverlay.HookInstalled())
     {
+        if (g_d3dOverlay.endScene.Idle())
+        {
+            (void)netplay::draw_hook::Install(g_d3dOverlay.endScene, g_d3dOverlay.endScene.target, reinterpret_cast<void*>(&HookedBattleLogEndScene));   // 起こすだけ
+            mod::Log("overlay hook: drawing resumed (the hook stayed installed)");
+        }
         return true;
     }
     if (g_d3dOverlay.HookAttempted())
@@ -2908,106 +2926,73 @@ bool EnsureD3d9OverlayHookInstalled()
     }
 
     void** vtable = (tempDevice != nullptr) ? *reinterpret_cast<void***>(tempDevice) : nullptr;
-    g_d3dOverlay.endSceneTarget = (vtable != nullptr) ? vtable[42] : nullptr;
-    g_d3dOverlay.resetTarget = (vtable != nullptr) ? vtable[16] : nullptr;
+    void* const endSceneTarget = (vtable != nullptr) ? vtable[42] : nullptr;
+    void* const resetTarget = (vtable != nullptr) ? vtable[16] : nullptr;
 
     tempDevice->Release();
     d3d9->Release();
     DestroyWindow(dummyWindow);
     UnregisterClassA(windowClass.lpszClassName, windowClass.hInstance);
 
-    if (g_d3dOverlay.endSceneTarget == nullptr)
+    if (endSceneTarget == nullptr)
     {
         mod::Log("BattleLog::EnsureD3d9OverlayHookInstalled: EndScene target unavailable");
         return false;
     }
 
-    const MH_STATUS createHookStatus = MH_CreateHook(
-        g_d3dOverlay.endSceneTarget,
-        reinterpret_cast<LPVOID>(&HookedBattleLogEndScene),
-        reinterpret_cast<LPVOID*>(&g_d3dOverlay.originalEndScene));
-    if (createHookStatus != MH_OK)
+    const MH_STATUS endSceneStatus = netplay::draw_hook::Install(g_d3dOverlay.endScene, endSceneTarget, reinterpret_cast<void*>(&HookedBattleLogEndScene));
+    if (endSceneStatus != MH_OK)
     {
         mod::Log(
-            "BattleLog::EnsureD3d9OverlayHookInstalled: MH_CreateHook failed status=%d target=%p",
-            static_cast<int>(createHookStatus),
-            g_d3dOverlay.endSceneTarget);
-        g_d3dOverlay.endSceneTarget = nullptr;
-        return false;
-    }
-
-    const MH_STATUS enableHookStatus = MH_EnableHook(g_d3dOverlay.endSceneTarget);
-    if (enableHookStatus != MH_OK)
-    {
-        mod::Log(
-            "BattleLog::EnsureD3d9OverlayHookInstalled: MH_EnableHook failed status=%d",
-            static_cast<int>(enableHookStatus));
-        (void)MH_RemoveHook(g_d3dOverlay.endSceneTarget);
-        g_d3dOverlay.endSceneTarget = nullptr;
-        g_d3dOverlay.originalEndScene = nullptr;
+            "BattleLog::EnsureD3d9OverlayHookInstalled: EndScene hook failed status=%d target=%p",
+            static_cast<int>(endSceneStatus),
+            endSceneTarget);
         return false;
     }
 
     // Reset のフック。入らなくても、重ねの描画は続ける（そのときは、切り替えで白くなる件が残る）
-    if (g_d3dOverlay.resetTarget != nullptr)
-    {
-        MH_STATUS resetStatus = MH_CreateHook(g_d3dOverlay.resetTarget, reinterpret_cast<LPVOID>(&HookedBattleLogReset), reinterpret_cast<LPVOID*>(&g_d3dOverlay.originalReset));
-        if (resetStatus == MH_OK) { resetStatus = MH_EnableHook(g_d3dOverlay.resetTarget); if (resetStatus != MH_OK) { (void)MH_RemoveHook(g_d3dOverlay.resetTarget); } }
-        if (resetStatus != MH_OK) { g_d3dOverlay.resetTarget = nullptr; g_d3dOverlay.originalReset = nullptr; }
-        mod::Log("BattleLog::EnsureD3d9OverlayHookInstalled: Reset hook status=%d target=%p", static_cast<int>(resetStatus), g_d3dOverlay.resetTarget);
-    }
+    const MH_STATUS resetStatus = netplay::draw_hook::Install(g_d3dOverlay.reset[0], resetTarget, reinterpret_cast<void*>(&HookedReset));
+    mod::Log("BattleLog::EnsureD3d9OverlayHookInstalled: Reset hook status=%d target=%p", static_cast<int>(resetStatus), g_d3dOverlay.reset[0].target);
 
     g_d3dOverlay.CompleteHookInstall(true);
     mod::Log(
         "BattleLog::EnsureD3d9OverlayHookInstalled: MinHook EndScene installed target=%p original=%p",
-        g_d3dOverlay.endSceneTarget,
-        reinterpret_cast<void*>(g_d3dOverlay.originalEndScene));
+        g_d3dOverlay.endScene.target,
+        g_d3dOverlay.endScene.original);
     return true;
 }
 
+// 通信対戦に入るとき: 描画の資源を放し、フックは入れたまま休ませる（外して入れ直すと、別の MOD と輪になることがある。draw_hook.h）
+void SuspendD3d9OverlayHook()
+{
+    ReleaseD3dTextures();
+    D3dOverlayState next = {};
+    if (g_d3dOverlay.HookInstalled())
+    {
+        next.hookPhase = g_d3dOverlay.hookPhase;
+        next.minhookInitialized = g_d3dOverlay.minhookInitialized;
+        next.endScene = g_d3dOverlay.endScene;
+        next.reset[0] = g_d3dOverlay.reset[0];   // Reset は休ませない: 対戦中の窓の切り替えでも、持っているものがあれば放す
+        next.reset[1] = g_d3dOverlay.reset[1];
+        netplay::draw_hook::Suspend(next.endScene);
+        mod::Log("overlay hook: drawing suspended for the online match (the hook stays installed)");
+    }
+    g_d3dOverlay = next;   // 入っていなければ、次に必要になったときに、もう一度入れてみる
+}
+
+// DLL を外すときだけ: 本当に外す
 bool ShutdownD3d9OverlayHook()
 {
     ReleaseD3dTextures();
-
-    if (g_d3dOverlay.resetTarget != nullptr)
+    (void)netplay::draw_hook::Uninstall(g_d3dOverlay.reset[1]);
+    (void)netplay::draw_hook::Uninstall(g_d3dOverlay.reset[0]);
+    void* const target = g_d3dOverlay.endScene.target;
+    const MH_STATUS status = netplay::draw_hook::Uninstall(g_d3dOverlay.endScene);
+    if (status != MH_OK)
     {
-        (void)MH_DisableHook(g_d3dOverlay.resetTarget);
-        (void)MH_RemoveHook(g_d3dOverlay.resetTarget);
-        g_d3dOverlay.resetTarget = nullptr;
-        g_d3dOverlay.originalReset = nullptr;
+        mod::Log("BattleLog::ShutdownD3d9OverlayHook: removing the EndScene hook failed status=%d target=%p", static_cast<int>(status), target);
+        return false;
     }
-
-    if (g_d3dOverlay.HookInstalled() && g_d3dOverlay.endSceneTarget != nullptr)
-    {
-        const MH_STATUS disableStatus =
-            MH_DisableHook(g_d3dOverlay.endSceneTarget);
-        if (disableStatus != MH_OK && disableStatus != MH_ERROR_DISABLED)
-        {
-            mod::Log(
-                "BattleLog::ShutdownD3d9OverlayHook: MH_DisableHook failed status=%d target=%p",
-                static_cast<int>(disableStatus),
-                g_d3dOverlay.endSceneTarget);
-            return false;
-        }
-
-        const MH_STATUS removeStatus =
-            MH_RemoveHook(g_d3dOverlay.endSceneTarget);
-        if (removeStatus != MH_OK && removeStatus != MH_ERROR_NOT_CREATED)
-        {
-            const MH_STATUS reenableStatus =
-                MH_EnableHook(g_d3dOverlay.endSceneTarget);
-            mod::Log(
-                "BattleLog::ShutdownD3d9OverlayHook: MH_RemoveHook failed status=%d target=%p reenableStatus=%d",
-                static_cast<int>(removeStatus),
-                g_d3dOverlay.endSceneTarget,
-                static_cast<int>(reenableStatus));
-            g_d3dOverlay.CompleteHookInstall(
-                reenableStatus == MH_OK
-                || reenableStatus == MH_ERROR_ENABLED);
-            return false;
-        }
-    }
-
     g_d3dOverlay = {};
     return true;
 }
@@ -6788,6 +6773,12 @@ void DrawDetailRows(
 bool ShutdownRenderOverlay()
 {
     return ShutdownD3d9OverlayHook();
+}
+
+bool SuspendRenderOverlayForOnlineSimulation()
+{
+    SuspendD3d9OverlayHook();
+    return true;
 }
 
 bool EnsureGameplayOverlayHook()

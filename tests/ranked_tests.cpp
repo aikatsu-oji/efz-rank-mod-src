@@ -1,10 +1,7 @@
 // ランク機能のオフライン試験（通信なし）。JSON の読み取りと、サーバー応答の解析、設定の読み取り。
-#include "netplay/bridge/safe_region_scan.h"
-#include <atomic>
-#include <cstring>
-#include <thread>
 #include "ranked/auto_restart.h"
 #include "ranked/mod_updater.h"
+#include "ranked/update_schedule.h"
 #include "ranked/json_lite.h"
 #include "ranked/rank_api.h"
 #include "ranked/titles.h"
@@ -34,6 +31,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include "netplay/bridge/safe_region_scan.h"   // reads windows.h: has to come after winsock2.h
 #include "ranked/ini_restore.h"
 
 static int g_fail = 0;
@@ -973,6 +971,96 @@ void TestResultGate()
     CHECK(cleared == ResultGate::kGuardFrames + ResultGate::kAfterFrames && !a.Held());
 }
 
+// When the mod looks for a new version while the game is running.
+void TestUpdateSchedule()
+{
+    using namespace ranked::updateschedule;
+    const uint32_t kMin = 60u * 1000u, kHour = 60u * kMin;
+    // starts at launch, one at a time, then once an hour
+    {
+        Schedule s;
+        CHECK(s.TryStart(1000, false));
+        CHECK(!s.TryStart(1000, false) && !s.TryStart(1000 + 5 * kHour, false));      // still running, however long it takes
+        s.Finish(Result::UpToDate, 5000);
+        CHECK(!s.TryStart(5001, false) && !s.TryStart(5000 + kHour - 1, false));
+        CHECK(s.TryStart(5000 + kHour, false));
+        s.Finish(Result::UpToDate, 6000 + kHour);
+        CHECK(!s.TryStart(6000 + 2 * kHour - 1, false) && s.TryStart(6000 + 2 * kHour, false));
+    }
+    // never during a match, also not the first one; right after it when it was due meanwhile
+    {
+        Schedule s;
+        CHECK(!s.TryStart(0, true) && !s.TryStart(kHour, true) && s.TryStart(kHour + 1, false));
+        s.Finish(Result::UpToDate, 2 * kHour);
+        CHECK(!s.TryStart(3 * kHour, true) && !s.TryStart(4 * kHour, true) && s.TryStart(4 * kHour + 1, false));
+    }
+    // installed: no more checks in this run
+    {
+        Schedule s;
+        CHECK(s.TryStart(1, false));
+        s.Finish(Result::Installed, 2);
+        CHECK(!s.TryStart(2 + kHour, false) && !s.TryStart(2 + 30 * kHour, false));
+    }
+    // no answer: again after 1, 5 and 15 minutes, then hourly; an answer starts the count again
+    {
+        Schedule s;
+        uint32_t t = 100;
+        CHECK(s.TryStart(t, false));
+        for (const uint32_t wait : {kMin, 5 * kMin, 15 * kMin, kHour, kHour})
+        {
+            s.Finish(Result::CheckFailed, t);
+            CHECK(!s.TryStart(t + wait - 1, false) && s.TryStart(t + wait, false));
+            t += wait;
+        }
+        s.Finish(Result::UpToDate, t);
+        CHECK(!s.TryStart(t + kHour - 1, false) && s.TryStart(t + kHour, false));
+        t += kHour;
+        s.Finish(Result::CheckFailed, t);
+        CHECK(!s.TryStart(t + kMin - 1, false) && s.TryStart(t + kMin, false));
+    }
+    // a version that cannot be installed is not downloaded (24 MB) every hour for ever
+    {
+        Schedule s;
+        uint32_t t = 100;
+        CHECK(s.TryStart(t, false));
+        for (const uint32_t wait : {kMin, 5 * kMin, 15 * kMin, kHour, 6 * kHour, 6 * kHour})
+        {
+            s.Finish(Result::InstallFailed, t);
+            CHECK(!s.TryStart(t + wait - 1, false) && s.TryStart(t + wait, false));
+            t += wait;
+        }
+    }
+    // given up for a match: again after it, but not more often than every 3 minutes (matches that are declined one after another)
+    {
+        Schedule s;
+        CHECK(s.TryStart(100, false));
+        s.Finish(Result::Postponed, 1000);
+        CHECK(!s.TryStart(1000 + 3 * kMin - 1, false) && !s.TryStart(1000 + 10 * kMin, true) && s.TryStart(1000 + 10 * kMin, false));
+        s.Finish(Result::Postponed, 2000 + 10 * kMin);
+        CHECK(s.TryStart(2000 + 13 * kMin, false));
+    }
+    // GetTickCount goes back to 0 after 49.7 days
+    {
+        Schedule s;
+        const uint32_t t = 0xFFFFFFFFu - kMin;
+        CHECK(s.TryStart(t, false));
+        s.Finish(Result::UpToDate, t);
+        CHECK(!s.TryStart(0xFFFFFFFFu, false) && !s.TryStart(0, false) && !s.TryStart(t + kHour - 1, false) && s.TryStart(t + kHour, false));
+        s.Finish(Result::UpToDate, 0);                                                // finishing exactly at 0 is an ordinary time
+        CHECK(!s.TryStart(kHour - 1, false) && s.TryStart(kHour, false));
+        s.Finish(Result::UpToDate, 0);
+        CHECK(s.TryStart(0x80000000u + kHour, false));                                // more than half of the range later (a very long match)
+    }
+    // the worst hour stays far below GitHub's 60 requests per hour and address (a check without an answer sends 2 requests)
+    for (const Result r : {Result::UpToDate, Result::CheckFailed, Result::InstallFailed, Result::Postponed})
+    {
+        Schedule s;
+        int checks = 0;
+        for (uint32_t t = 0; t < kHour; t += 1000) { if (s.TryStart(t, false)) { ++checks; s.Finish(r, t); } }
+        CHECK(checks >= 1 && checks <= 20);
+    }
+}
+
 // The scan of the helper's memory: a region that disappears after VirtualQuery must not end the process.
 void TestSafeRegionScan()
 {
@@ -1345,6 +1433,15 @@ void TestModUpdater()
     CHECK(Install(good, rr, path, &err));
     CHECK(readFile(path) == newDll);
     CHECK(readFile(path + L".old") == "MZ-old");
+    // 対戦の開始（補助プロセスが DLL を読んでいる間）と重なったら、少し待ってから入れ替える
+    {
+        HANDLE held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        std::thread release([held] { Sleep(700); CloseHandle(held); });
+        CHECK(Install(good, rr, path, &err));
+        release.join();
+        CHECK(readFile(path) == newDll && readFile(path + L".new") == "<missing>");
+    }
     // ハッシュが違えば、入れ替えない
     Fetcher bad = [&](const std::string& url, std::string* body) { if (url == sha) { *body = std::string(64, '0'); return true; } if (url == dll) { *body = "MZ-tampered"; return true; } return false; };
     CHECK(!Install(bad, rr, path, &err) && err == "hash mismatch");
@@ -1370,8 +1467,8 @@ void TestIniRestore()
     namespace ir = ranked::ini_restore;
     wchar_t tmp[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tmp);
-    const std::wstring ini = std::wstring(tmp) + L"efz_ini_restore_test.ini";
-    const std::wstring side = std::wstring(tmp) + L"efz_ini_restore_test_side.ini";
+    const std::wstring ini = std::wstring(tmp) + L"efz_ini_restore_test_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+    const std::wstring side = std::wstring(tmp) + L"efz_ini_restore_test_side_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
     auto reset = [&](const wchar_t* port, const wchar_t* addr) {
         DeleteFileW(ini.c_str()); DeleteFileW(side.c_str());
         WritePrivateProfileStringW(L"Network", L"Name", L"x", ini.c_str());
@@ -1434,6 +1531,7 @@ int main()
     TestBetween();
     TestAutoRestart();
     TestSafeRegionScan();
+    TestUpdateSchedule();
     TestNews();
     TestResultGate();
     TestExitSafeThread();

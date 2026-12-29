@@ -1126,7 +1126,8 @@ std::string DoHttpGetViaWinHttp(
 std::string DoHttpGetViaWinInet(
     const std::string& fullUrl,
     DWORD connectTimeoutMs = kConnectTimeoutMs,
-    DWORD receiveTimeoutMs = kReceiveTimeoutMs)
+    DWORD receiveTimeoutMs = kReceiveTimeoutMs,
+    bool (*cancelled)() = nullptr)
 {
     std::string result;
     WinInetApi& api = GetWinInetApi();
@@ -1188,6 +1189,11 @@ std::string DoHttpGetViaWinInet(
     char buffer[4096] = {};
     for (;;)
     {
+        if (cancelled != nullptr && cancelled())
+        {
+            result.clear();
+            break;
+        }
         DWORD bytesRead = 0;
         if (!api.ReadFile(hUrl, buffer, sizeof(buffer), &bytesRead))
         {
@@ -4164,8 +4170,8 @@ void LobbySession::ProcessPendingActions()
     }
 }
 
-std::string HttpGetViaWinInet(const std::string& url, DWORD connectTimeoutMs, DWORD receiveTimeoutMs)
+std::string HttpGetViaWinInet(const std::string& url, DWORD connectTimeoutMs, DWORD receiveTimeoutMs, bool (*cancelled)())
 {
-    return DoHttpGetViaWinInet(url, connectTimeoutMs, receiveTimeoutMs);
+    return DoHttpGetViaWinInet(url, connectTimeoutMs, receiveTimeoutMs, cancelled);
 }
 }

@@ -12,10 +12,14 @@ int g_failures = 0;
 bool g_delayLoader = false;
 HANDLE g_delayedThread = nullptr;
 LPVOID g_remotePath = nullptr;
+std::wstring g_swapDuringInjection;   // not empty: an update tries to move this DLL aside exactly when the helper is about to load it
+bool g_swappedDuringInjection = false;
 
 HANDLE WINAPI ControlledCreateRemoteThread(HANDLE process, LPSECURITY_ATTRIBUTES attributes,
     SIZE_T stackSize, LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD flags, LPDWORD threadId)
 {
+    if (!g_swapDuringInjection.empty())
+        g_swappedDuringInjection = MoveFileExW(g_swapDuringInjection.c_str(), (g_swapDuringInjection + L".old").c_str(), 0) != FALSE;
     HANDLE thread = CreateRemoteThread(process, attributes, stackSize, start, parameter,
         flags | (g_delayLoader ? CREATE_SUSPENDED : 0), threadId);
     if (thread != nullptr && g_delayLoader)
@@ -166,10 +170,89 @@ void TestInjection(const wchar_t* suffix, bool delayLoader = false)
     Expect(DeleteFileW(fixture.c_str()) != FALSE, "fixture DLL is removed");
     Expect(RemoveDirectoryW(directory.c_str()) != FALSE, "fixture directory is removed");
 }
+
+// ---- The auto-update replaced the DLL on disk while this process still runs the previous one ----
+std::string ReadAll(const std::wstring& path)
+{
+    std::string out;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    char buf[65536]; DWORD n = 0;
+    while (ReadFile(f, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
+    CloseHandle(f);
+    return out;
+}
+void WriteAll(const std::wstring& path, const std::string& data)
+{
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD n = 0;
+    Expect(f != INVALID_HANDLE_VALUE && WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &n, nullptr) && n == data.size(), "file is written");
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+}
+DWORD StampOf(HANDLE process, uintptr_t base)
+{
+    IMAGE_DOS_HEADER dos = {}; IMAGE_NT_HEADERS nt = {};
+    if (!ReadProcessMemory(process, reinterpret_cast<void*>(base), &dos, sizeof(dos), nullptr)) return 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<void*>(base + dos.e_lfanew), &nt, sizeof(nt), nullptr)) return 0;
+    return nt.FileHeader.TimeDateStamp;
+}
+std::string OtherVersion(std::string dll, char salt)   // the same DLL with another build stamp
+{
+    const LONG at = reinterpret_cast<const IMAGE_DOS_HEADER*>(dll.data())->e_lfanew;
+    dll[static_cast<size_t>(at) + 8] = static_cast<char>(dll[static_cast<size_t>(at) + 8] ^ salt);
+    return dll;
+}
+enum class Disk { Untouched, Swapped, HalfSwapped, SwappedTwice, OldLost, SwapWhileLoading };
+void TestAfterUpdate(Disk disk, const char* name)
+{
+    std::fprintf(stderr, "after update: %s\n", name);
+    g_delayLoader = false;
+    wchar_t temp[MAX_PATH] = {}, system[MAX_PATH] = {}, executable[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp); GetSystemDirectoryW(system, MAX_PATH); GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    const std::wstring directory = std::wstring(temp) + L"efz_injection_" + std::to_wstring(GetCurrentProcessId()) + L"_update" + std::to_wstring(static_cast<int>(disk));
+    const std::wstring path = directory + L"\\fixture.dll", old = path + L".old", moved = path + L".moved";
+    CreateDirectoryW(directory.c_str(), nullptr);
+    const std::string running = ReadAll(std::wstring(system) + L"\\version.dll");
+    Expect(!running.empty(), "fixture is read");
+    WriteAll(path, running);
+    g_fixtureModule = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    Expect(g_fixtureModule != nullptr, "fixture module loads");
+    const DWORD stamp = StampOf(GetCurrentProcess(), reinterpret_cast<uintptr_t>(g_fixtureModule));
+    if (disk != Disk::Untouched && disk != Disk::SwapWhileLoading)
+    {
+        Expect(MoveFileExW(path.c_str(), (disk == Disk::OldLost ? moved : old).c_str(), 0) != FALSE, "the running DLL can be moved aside");
+        if (disk != Disk::HalfSwapped) WriteAll(path, OtherVersion(running, 1));
+        if (disk == Disk::SwappedTwice) WriteAll(path, OtherVersion(running, 2));
+        if (disk == Disk::OldLost) WriteAll(old, OtherVersion(running, 4));      // an .old of yet another version
+        else Expect(DeleteFileW(old.c_str()) == FALSE, "the .old in use cannot be deleted by the cleanup of the next update");
+    }
+    {
+        Child child;
+        STARTUPINFOW startup = {}; startup.cb = sizeof(startup);
+        Expect(CreateProcessW(executable, nullptr, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child.process) != FALSE, "child is created");
+        uintptr_t remoteBase = 0;
+        if (disk == Disk::SwapWhileLoading) { g_swapDuringInjection = path; g_swappedDuringInjection = false; }
+        const bool injected = netplay::bridge::takeover::InjectSelf(child.process.hProcess, &remoteBase);
+        g_swapDuringInjection.clear();
+        // The helper is patched with offsets of OUR image: it must never run another version. Refusing is better than a crash.
+        Expect(injected ? StampOf(child.process.hProcess, remoteBase) == stamp : disk == Disk::OldLost, "the helper loads the version that is running here");
+        if (disk == Disk::SwapWhileLoading) Expect(!g_swappedDuringInjection, "an update cannot replace the DLL while the helper is loading it");
+    }
+    FreeLibrary(g_fixtureModule);
+    g_fixtureModule = nullptr;
+    for (const std::wstring& f : {path, old, moved}) DeleteFileW(f.c_str());
+    Expect(RemoveDirectoryW(directory.c_str()) != FALSE, "fixture directory is removed");
+}
 }
 
 int main()
 {
+    TestAfterUpdate(Disk::Untouched, "not replaced");
+    TestAfterUpdate(Disk::Swapped, "replaced");
+    TestAfterUpdate(Disk::HalfSwapped, "in the middle of the swap");
+    TestAfterUpdate(Disk::SwappedTwice, "replaced twice");
+    TestAfterUpdate(Disk::OldLost, "the running file is nowhere");
+    TestAfterUpdate(Disk::SwapWhileLoading, "the swap comes while the helper is loading");
     TestInjection(L"_timeout", true);
     TestInjection(L"_ascii");
     TestInjection(L"_\u6C38\u9060_\u03A9");
