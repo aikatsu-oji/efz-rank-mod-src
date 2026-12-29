@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include "netplay/bridge/safe_region_scan.h"
 #include "netplay/bridge/revival_takeover.h"
 #include "netplay/bridge/native_log_history.h"
 #include "netplay/bridge/console_handoff_policy.h"
@@ -2634,6 +2635,8 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
             : "unknown");
     LogInjectedPeerManagerLayout("injected peer-manager scan layout");
 
+    const safe_scan::Buffer scanBuffer;
+    size_t unreadablePages = 0;
     SYSTEM_INFO sysInfo = {};
     GetSystemInfo(&sysInfo);
 
@@ -2656,27 +2659,28 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
         }
 
         if (IsWritableUserRegion(mbi)
+            && !scanBuffer.Owns(mbi)
             && mbi.RegionSize >= kInjectedPeerManagerMinScanSpan)
         {
             ++writableRegionCount;
-            const auto* regionBase = static_cast<const uint8_t*>(mbi.BaseAddress);
-            const SIZE_T limit = mbi.RegionSize - kInjectedPeerManagerMinScanSpan;
-            for (SIZE_T off = 0; off <= limit; off += sizeof(uint32_t))
+            // Other helper threads may free this region while we look at it (the helper is closing its session at this point):
+            // everything is read through safe_scan, never directly.
+            const uintptr_t firstPid =
+                reinterpret_cast<uintptr_t>(mbi.BaseAddress) + kInjectedPeerManagerSelfPidOffset;
+            const uintptr_t lastPid =
+                firstPid + (mbi.RegionSize - kInjectedPeerManagerMinScanSpan);
+            safe_scan::ForEachDword(scanBuffer, firstPid, lastPid + sizeof(DWORD), selfPid, &unreadablePages,
+                [&](uintptr_t pidAddress) -> bool
             {
-                const auto* candidate = regionBase + off;
-                if (*reinterpret_cast<const DWORD*>(candidate + kInjectedPeerManagerSelfPidOffset)
-                    != selfPid)
-                {
-                    continue;
-                }
+                const uintptr_t candidate = pidAddress - kInjectedPeerManagerSelfPidOffset;
                 ++selfPidHits;
 
-                const HANDLE hostProcessHandle =
-                    *reinterpret_cast<HANDLE const*>(candidate + kInjectedPeerManagerHostHandleOffset);
-                if (hostProcessHandle == nullptr || hostProcessHandle == INVALID_HANDLE_VALUE)
+                HANDLE hostProcessHandle = nullptr;
+                if (!safe_scan::Read(candidate + kInjectedPeerManagerHostHandleOffset, &hostProcessHandle, sizeof(hostProcessHandle))
+                    || hostProcessHandle == nullptr || hostProcessHandle == INVALID_HANDLE_VALUE)
                 {
                     ++invalidHandleRejects;
-                    continue;
+                    return true;
                 }
 
                 DWORD handleFlags = 0;
@@ -2685,7 +2689,7 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
                     || !GetExitCodeProcess(hostProcessHandle, &exitCode))
                 {
                     ++handleQueryRejects;
-                    continue;
+                    return true;
                 }
 
                 bool accept = false;
@@ -2720,11 +2724,11 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
 
                 if (!accept)
                 {
-                    continue;
+                    return true;
                 }
 
                 const uintptr_t candidatePtr =
-                    reinterpret_cast<uintptr_t>(candidate);
+                    candidate;
                 const InjectedPeerManagerValidation validation =
                     ValidateInjectedPeerManagerPointer(candidatePtr, hostPid);
                 LogInjectedPeerManagerValidation(
@@ -2737,17 +2741,14 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
                 if (!validation.valid)
                 {
                     lastValidationDetail = EncodeInjectedPeerManagerReason(validation.reason);
-                    continue;
+                    return true;
                 }
 
                 lastValidationDetail = 0;
                 usedStrictHostMatch = usedStrictHostMatch || validation.strictCheckUsed;
                 candidates.push_back(candidatePtr);
-                if (candidates.size() > 8u)
-                {
-                    break;
-                }
-            }
+                return candidates.size() <= 8u;
+            });
         }
 
         const uintptr_t next =
@@ -2769,7 +2770,7 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
     LogInjectedPeerQuitDiagnosticLine(
         "Takeover: injected peer-manager scan summary regions=%lu writable=%lu "
         "selfPidHits=%lu invalidHandle=%lu handleQueryFail=%lu strictMatch=%lu "
-        "strictMismatch=%lu fallbackAlive=%lu fallbackDead=%lu candidates=%u",
+        "strictMismatch=%lu fallbackAlive=%lu fallbackDead=%lu candidates=%u unreadablePages=%lu",
         static_cast<unsigned long>(regionCount),
         static_cast<unsigned long>(writableRegionCount),
         static_cast<unsigned long>(selfPidHits),
@@ -2779,7 +2780,8 @@ static uintptr_t FindInjectedPeerManagerPointer(DWORD hostPid, bool* outUsedStri
         static_cast<unsigned long>(strictPidMismatches),
         static_cast<unsigned long>(fallbackAliveMatches),
         static_cast<unsigned long>(fallbackDeadRejects),
-        static_cast<unsigned>(candidates.size()));
+        static_cast<unsigned>(candidates.size()),
+        static_cast<unsigned long>(unreadablePages));
 
     if (candidates.size() != 1u)
     {

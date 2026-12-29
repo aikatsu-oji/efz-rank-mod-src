@@ -2,6 +2,7 @@
 
 #include "logger.h"
 #include "netplay/assets/assets.h"
+#include "netplay/core/battle_log_menu.h"
 #include "netplay/core/network_endpoint.h"
 #include "netplay/core/mod_settings.h"
 #include "netplay/core/validation.h"
@@ -413,8 +414,42 @@ void RunTransitionFadeIn(uint32_t screenContext)
     mod::Log("RunTransitionFadeIn: complete result=%d", fadeResult);
 }
 
+bool CanReadSurface(uint32_t surface);
+
+// 画面の装置（ロック・自動オフで失われる）が使えずに、画像を読めなかったことの記録。どれも、ゲームの更新のスレッドだけが使う
+bool g_assetsFailedByDevice = false;
+bool g_titleAssetsPending = false;
+ULONGLONG g_deviceWaitFailedMs = 0;
+
+bool AssetsFailedByDevice() { return g_assetsFailedByDevice; }
+
+// 装置が戻るまで、5 秒まで待つ。続けて失敗している間は、待たない（毎回 5 秒ずつ止めない）
+bool WaitForDeviceBeforeLoad(uint32_t screenContext)
+{
+    const bool again = g_deviceWaitFailedMs != 0 && GetTickCount64() - g_deviceWaitFailedMs < 60000;
+    if (netplay::battle_log::WaitForGameDevice(screenContext, again ? 0 : 5000)) { g_deviceWaitFailedMs = 0; return true; }
+    g_deviceWaitFailedMs = GetTickCount64();
+    return false;
+}
+
+void RetryTitleAssetsIfPending(uint32_t screenContext)
+{
+    static ULONGLONG s_lastMs = 0;
+    if (!g_titleAssetsPending || GetTickCount64() - s_lastMs < 500) { return; }
+    s_lastMs = GetTickCount64();
+    (void)LoadTitleAssets(screenContext);
+}
+
 bool LoadTitleAssets(uint32_t screenContext)
 {
+    g_titleAssetsPending = false;
+    if (!WaitForDeviceBeforeLoad(screenContext))
+    {
+        if (!g_assetsFailedByDevice) { mod::Log("LoadTitleAssets: the display device is not usable - will retry"); }
+        g_assetsFailedByDevice = true;
+        g_titleAssetsPending = true;
+        return false;
+    }
     mod::Log("LoadTitleAssets: begin (screenContext=0x%08X)", screenContext);
     auto const loadCompressedImageFile = reinterpret_cast<LoadCompressedImageFileFn>(RuntimeAddress(kVaLoadCompressedImageFile));
     auto const loadBgrColorsFromRawFile = reinterpret_cast<LoadBgrColorsFromRawFileFn>(RuntimeAddress(kVaLoadBgrColorsFromRawFile));
@@ -453,6 +488,8 @@ bool LoadTitleAssets(uint32_t screenContext)
             static_cast<unsigned long>(loadedTitleObjectsSurface));
         return false;
     }
+    if (!CanReadSurface(loadedTitleObjectsSurface)) { g_assetsFailedByDevice = true; g_titleAssetsPending = true; return false; }
+    g_assetsFailedByDevice = false;
 
     const bool bgPaletteOk = loadBgrColorsFromRawFile(static_cast<int>(screenContext + kOffsetPalette), "system\\title.dat", 0, 1, 192) != 0;
     const bool objPaletteOk = loadBgrColorsFromRawFile(static_cast<int>(screenContext + kOffsetPalette), titleObjPathC, 0, 193, 48) != 0;
@@ -696,9 +733,27 @@ void SaveNetplayNicknameToIni(const std::string& nickname)
     mod::Log("SaveNetplayNicknameToIni: wrote Network.Name='%s' path='%s'", name.c_str(), iniPath.c_str());
 }
 
+// ゲームの「1 点の色を読む」処理（0x40BCC0）は、面のロックに失敗しても結果を見ずに読み、落ちる。先に、読めるかを確かめる
+bool CanReadSurface(uint32_t surface)
+{
+    if (surface == 0) { return false; }
+    uint32_t desc[0x6C / 4] = {};
+    desc[0] = 0x6C;   // DDSURFACEDESC
+    void** const vtable = *reinterpret_cast<void***>(surface);
+    auto const lock = reinterpret_cast<HRESULT(__stdcall*)(uint32_t, void*, void*, DWORD, HANDLE)>(vtable[25]);
+    auto const unlock = reinterpret_cast<HRESULT(__stdcall*)(uint32_t, void*)>(vtable[32]);
+    const HRESULT hr = lock(surface, nullptr, desc, 1, nullptr);
+    void* const bits = reinterpret_cast<void*>(desc[9]);   // lpSurface
+    if (SUCCEEDED(hr) && bits != nullptr) { (void)unlock(surface, bits); return true; }
+    mod::Log("LoadNetplayAssets: the image surface cannot be read (lock=0x%08lX bits=%p)", static_cast<unsigned long>(hr), bits);
+    if (SUCCEEDED(hr)) { (void)unlock(surface, bits); }
+    return false;
+}
+
 bool LoadNetplayAssets(uint32_t screenContext)
 {
     mod::Log("LoadNetplayAssets: begin (screenContext=0x%08X)", screenContext);
+    g_assetsFailedByDevice = false;
     const std::string bgPath = ResolveNetplayBackgroundPath(g_moduleDirectory);
     if (bgPath.empty())
     {
@@ -800,6 +855,12 @@ bool LoadNetplayAssets(uint32_t screenContext)
         ReadFrontendSurfaceSlot(screenContext, FrontendSurfaceSlot::Background);
     const uint32_t oldObjectsSurface =
         ReadFrontendSurfaceSlot(screenContext, FrontendSurfaceSlot::Objects);
+    if (!WaitForDeviceBeforeLoad(screenContext))
+    {
+        g_assetsFailedByDevice = true;
+        mod::Log("LoadNetplayAssets: the display device is not usable - the menu images are not loaded");
+        return false;
+    }
     ReleaseFrontendSurfaceSlots(screenContext, "netplay_assets");
 
     loadCompressedImageFile(
@@ -826,6 +887,7 @@ bool LoadNetplayAssets(uint32_t screenContext)
             static_cast<unsigned long>(loadedNetplayObjectsSurface));
         return false;
     }
+    if (!CanReadSurface(loadedNetplayObjectsSurface)) { g_assetsFailedByDevice = true; g_titleAssetsPending = true; return false; }
 
     const bool bgPaletteOk =
         loadBgrColorsFromRawFile(static_cast<int>(screenContext + kOffsetPalette), bgPath.c_str(), 0, 1, 192) != 0;

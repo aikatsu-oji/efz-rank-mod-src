@@ -10,6 +10,8 @@
 #include <d3d9.h>
 #include <algorithm>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
@@ -32,10 +34,12 @@ struct Entry
     IDirect3DTexture9* reduced[2] = {};   // 1/2 と 1/4
     int w = 0, h = 0;
     DWORD failedAt = 0;
+    ULONGLONG askedAt = 0;   // 初めて頼んだ時刻（回るアイコンを出す長さ）
     int failures = 0;
 };
 constexpr DWORD kRetryMs = 10 * 60 * 1000;   // 取れなかった画像は、10 分あけて取り直す
 constexpr int kMaxFailures = 3;              // 同じ画像は、起動 1 回につき 3 回まで
+constexpr ULONGLONG kWaitMs = 8000;          // 回るアイコンを出す長さの上限。これを過ぎたら文字にする
 constexpr size_t kMaxBytes = 2u * 1024u * 1024u;
 
 std::mutex g_mutex;
@@ -93,6 +97,11 @@ void Worker()
             g_wake.wait(lock, [] { return !g_queue.empty(); });
             id = g_queue.front();
             g_queue.pop_front();
+        }
+        {
+            // 試験用: 取りに行く前に待つ（回るアイコンと、時間切れで文字になるところを見る）
+            char wait[16] = {};
+            if (GetEnvironmentVariableA("EFZ_TEST_PLATE_DELAY_MS", wait, sizeof(wait)) > 0) { Sleep(static_cast<DWORD>((std::min)(60000, (std::max)(0, std::atoi(wait))))); }
         }
         bool ok = false;
         const auto cat = ranked::GetTitleCatalog();
@@ -215,6 +224,7 @@ void* Get(IDirect3DDevice9* device, const std::string& fileId, int* w, int* h, f
         else
         {
             e.state = State::Queued;
+            if (e.askedAt == 0) { e.askedAt = GetTickCount64(); }
             g_queue.push_back(fileId);
             if (!g_workerStarted) { g_workerStarted = true; g_worker = std::thread(Worker); }
             g_wake.notify_one();
@@ -261,6 +271,15 @@ std::string IdForText(const std::string& titleText)
 
 void NoteRank(const std::string& rankName, const std::string& fileId) { if (!rankName.empty()) { NoteText("\x01" + rankName, fileId); } }
 std::string IdForRank(const std::string& rankName) { return rankName.empty() ? std::string() : IdForText("\x01" + rankName); }
+
+bool Loading(const std::string& fileId)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_entries.find(fileId);
+    if (it == g_entries.end()) { return false; }
+    const Entry& e = it->second;
+    return (e.state == State::Queued || e.state == State::OnDisk) && e.failures == 0 && e.askedAt != 0 && GetTickCount64() - e.askedAt < kWaitMs;
+}
 
 bool Ready(const std::string& fileId)
 {

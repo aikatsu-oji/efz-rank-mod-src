@@ -34,12 +34,14 @@ struct DialogInfo
     std::string title;     // main message
     std::string detail;    // second line (opponent, rank)
     std::string hint;      // small key help
-    std::string buttons[2];  // empty = not shown
+    std::string buttons[3];  // empty = not shown (the third one: result screen only, "stop searching too")
+    std::string modeTag;     // "Ranked Match" / "Free Match" label on top of the match-found windows (empty = none)
+    bool modeRanked = false; // colours of that window: ranked = gold, free = light blue
     int buttonCount = 0;
     int selected = 0;        // highlighted button
     int countdown = -1;      // big number (seconds left), -1 = none
     bool urgent = false;   // a match is waiting for your answer
-    // Result screen between two games (continue / quit): buttons[0..1], selected, countdown are used; the rest is below
+    // Result screen between two games (continue / quit / quit and stop searching): buttons[0..2], selected, countdown are used; the rest is below
     bool rematch = false;
     std::string rmMe, rmOpp;         // names (mine / the opponent's)
     int rmNeed = 2, rmLeftMs = 0, rmLimitMs = 20000;

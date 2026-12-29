@@ -4817,6 +4817,17 @@ void EnterNetplayMenu(uint32_t screenContext, bool skipFadeOut)
 
     if (!LoadNetplayAssets(screenContext))
     {
+        if (AssetsFailedByDevice())
+        {
+            // 画面の装置が使えないだけ（ロック・自動オフ）: ファイルはあるので、メニューを使えなくはしない。タイトルに残り、次に開くときに、読み直す
+            mod::Log("EnterNetplayMenu: the display device is not usable - staying on the title, the menu can be opened again");
+            if (!skipFadeOut)
+            {
+                (void)LoadTitleAssets(screenContext);
+                RunTransitionFadeIn(screenContext);
+            }
+            return;
+        }
         mod::Log("EnterNetplayMenu: assets load failed - netplay menu disabled");
         mod::Log("EnterNetplayMenu: ensure netplay_bgd.dat, netplay_bgn.dat, and netplay_ob.dat are next to the DLL or in mods\\efz_rank_mod\\assets\\");
         g_netplayAssetsAvailable = false;

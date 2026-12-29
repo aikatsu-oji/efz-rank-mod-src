@@ -1,4 +1,8 @@
 // ランク機能のオフライン試験（通信なし）。JSON の読み取りと、サーバー応答の解析、設定の読み取り。
+#include "netplay/bridge/safe_region_scan.h"
+#include <atomic>
+#include <cstring>
+#include <thread>
 #include "ranked/auto_restart.h"
 #include "ranked/mod_updater.h"
 #include "ranked/json_lite.h"
@@ -969,6 +973,65 @@ void TestResultGate()
     CHECK(cleared == ResultGate::kGuardFrames + ResultGate::kAfterFrames && !a.Held());
 }
 
+// The scan of the helper's memory: a region that disappears after VirtualQuery must not end the process.
+void TestSafeRegionScan()
+{
+    namespace ss = netplay::bridge::safe_scan;
+    const DWORD kValue = 0x5AFE1234u;
+    const size_t kSize = 1024u * 1024u;
+    const auto count = [&](const ss::Buffer& b, uintptr_t base, size_t* skipped) {
+        size_t n = 0;
+        ss::ForEachDword(b, base, base + kSize, kValue, skipped, [&](uintptr_t) { ++n; return true; });
+        return n;
+    };
+    ss::Buffer buf;
+    CHECK(buf.get() != nullptr);
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
+    for (size_t off : {size_t{0}, size_t{8192}, ss::kChunk - 4u, ss::kChunk, kSize - 4u}) { std::memcpy(mem + off, &kValue, 4); }
+    size_t skipped = 0;
+    CHECK(count(buf, base, &skipped) == 5 && skipped == 0);
+    size_t stopped = 0;
+    ss::ForEachDword(buf, base, base + kSize, kValue, nullptr, [&](uintptr_t) { ++stopped; return false; });
+    CHECK(stopped == 1);
+    MEMORY_BASIC_INFORMATION mbi = {};
+    CHECK(VirtualQuery(buf.get(), &mbi, sizeof(mbi)) == sizeof(mbi) && buf.Owns(mbi));
+    CHECK(VirtualQuery(mem, &mbi, sizeof(mbi)) == sizeof(mbi) && !buf.Owns(mbi));
+    VirtualFree(mem + 4096, 4096, MEM_DECOMMIT);                      // one page is gone: the hits around it are still found
+    CHECK(count(buf, base, &skipped) == 5 && skipped == 1);
+    DWORD old = 0;
+    VirtualProtect(mem + 8192, 4096, PAGE_NOACCESS, &old);            // the page with a hit cannot be read any more
+    skipped = 0;
+    CHECK(count(buf, base, &skipped) == 4 && skipped == 2);
+    VirtualFree(mem, 0, MEM_RELEASE);                                 // everything is gone after it was queried
+    skipped = 0;
+    CHECK(count(buf, base, &skipped) == 0 && skipped == kSize / 4096u);
+
+    // the same with another thread taking pages away and giving them back all the time
+    mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    std::memcpy(mem, &kValue, 4);
+    std::atomic<bool> stop{false};
+    std::thread other([&] {
+        while (!stop.load())
+        {
+            VirtualFree(mem + 65536, kSize - 65536, MEM_DECOMMIT);
+            VirtualAlloc(mem + 65536, kSize - 65536, MEM_COMMIT, PAGE_READWRITE);
+        }
+    });
+    size_t runs = 0, bad = 0, gone = 0;
+    const DWORD t0 = GetTickCount();
+    while (GetTickCount() - t0 < 1500)
+    {
+        if (count(buf, reinterpret_cast<uintptr_t>(mem), &gone) != 1) { ++bad; }
+        ++runs;
+    }
+    stop = true;
+    other.join();
+    VirtualFree(mem, 0, MEM_RELEASE);
+    CHECK(bad == 0 && runs > 20 && gone > 0);                         // gone > 0: the pages really went away during the scans
+}
+
 void TestAutoRestart()
 {
     using namespace ranked::autorestart;
@@ -984,6 +1047,9 @@ void TestAutoRestart()
     CHECK(!w.Tick(true, 0xFFFFFFF0u, 8000));
     CHECK(!w.Tick(true, 0x00000100u, 8000));     // 一周後、0x110 ms しかたっていない
     CHECK(w.Tick(true, 0xFFFFFFF0u + 8000u, 8000));
+    CHECK(ResumeMode("ranked", "0.1.36", "0.1.36") == "ranked" && ResumeMode("both", "0.1.36", "0.1.36") == "both" && ResumeMode("free", "0.1.36", "0.1.36") == "free");
+    CHECK(ResumeMode("ranked", "0.1.36", "0.1.35").empty());   // 入れ替わっていない
+    CHECK(ResumeMode("ranked", "", "").empty() && ResumeMode("x", "0.1.36", "0.1.36").empty() && ResumeMode("", "0.1.36", "0.1.36").empty());
     CHECK(StripProgramToken(L"\"C:\\Games\\EFZ\\efz.exe\" -w --x 1") == L"-w --x 1");
     CHECK(StripProgramToken(L"C:\\EFZ\\efz.exe") == L"");
     CHECK(StripProgramToken(L"  efz.exe   a b ") == L"a b ");
@@ -1036,6 +1102,24 @@ void TestRankedGuard()
     CHECK(!StartFailedAfter(1, 6000, 5000));    // connecting: fine
     CHECK(!StartFailedAfter(5, 6000, 5000));    // the ended session of the last match: not a failure of this start
     CHECK(StartFailedAfter(4, 10, 0xFFFFFF00u + 0x10));   // the tick counter wraps
+    // why the start failed, as a short code for the server log: never the text itself, always accepted by the server ([a-z0-9_], 1-40 chars)
+    CHECK(StartFailDetail(true, "Session already active", false) == "start_session_failed_already_active");
+    CHECK(StartFailDetail(true, "session start already in progress", false) == "start_session_failed_start_running");
+    CHECK(StartFailDetail(true, "[Wine] CreateProcess(EfzRevival.exe) failed", false) == "start_session_failed_create_process");
+    CHECK(StartFailDetail(true, "Self injection failed", false) == "start_session_failed_inject");
+    CHECK(StartFailDetail(true, "connect to 192.0.2.1 failed", true) == "start_session_failed_console_error");
+    CHECK(StartFailDetail(true, "C:\\Users\\someone", false) == "start_session_failed_other" && StartFailDetail(true, nullptr, false) == "start_session_failed_other");
+    CHECK(StartFailDetail(false, "Session already active", false) == "start_session_failed_not_ready");   // left over from an earlier start
+    for (const char* t : {"Session already active", "session start already in progress", "start canceled", "Could not start the netplay worker. Please try again.",
+                          "Previous external Revival launcher is still exiting; try again shortly.", "Tournament cleanup is still in progress; try again after returning to title.",
+                          "Revival netplay session Protocol setup failed.", "IPC setup failed", "EfzRevival.dll unavailable", "Unsupported EfzRevival.dll profile", "EfzRevival.ini write failed",
+                          "[Wine] failed to get self module path", "CreateProcess(EfzRevival.exe) failed", "[Wine] DLL injection failed", "IAT patch failed",
+                          "Helper console capture worker unavailable", "Failed to resume EfzRevival helper main thread", "Helper process-exit watcher unavailable",
+                          "EfzRevival process ended during connect", "Invalid Revival netplay session address or port."})
+    {
+        const std::string d = StartFailDetail(true, t, false);
+        CHECK(d != "start_session_failed_other" && d.size() <= 40 && d.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos);
+    }
 }
 
 void TestSyncCheck()
@@ -1349,6 +1433,7 @@ int main()
     TestSyncCheck();
     TestBetween();
     TestAutoRestart();
+    TestSafeRegionScan();
     TestNews();
     TestResultGate();
     TestExitSafeThread();

@@ -1,4 +1,5 @@
 // コンボトライアルの、ゲーム側。メモリの読み取りだけで、ゲームの処理には手を入れない。
+#include "netplay/core/name_prompt.h"
 #include "trial/trial_runtime.h"
 #include "trial/trial_launch.h"
 
@@ -919,7 +920,7 @@ bool ForegroundIsThisProcess()
     if (fg == nullptr) { return false; }
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    return pid == GetCurrentProcessId();
+    return pid == GetCurrentProcessId() && !netplay::name_prompt::Typing();
 }
 }
 

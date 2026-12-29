@@ -10,6 +10,15 @@ namespace autorestart
 {
 // The restart waits until the game has been idle (title screen, no match, nothing open) for this long.
 constexpr uint32_t kGraceMs = 8000;
+// While a match is being looked for: how long the notice is shown before the restart.
+constexpr uint32_t kSearchNoticeMs = 3000;
+
+// The search to go on with after a restart for an update ("" = none): only when the new version is really the one running.
+inline std::string ResumeMode(const std::string& mode, const std::string& restartedFor, const std::string& running)
+{
+    if (restartedFor.empty() || restartedFor != running) { return std::string(); }
+    return (mode == "ranked" || mode == "free" || mode == "both") ? mode : std::string();
+}
 
 // Counts how long the "safe to restart" condition has held without a break.
 struct Gate

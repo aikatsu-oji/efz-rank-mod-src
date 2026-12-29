@@ -98,4 +98,44 @@ inline bool StartFailedAfter(int phase, uint32_t phaseTick, uint32_t startTick)
     constexpr int kFailed = 4;
     return phase == kFailed && static_cast<int32_t>(phaseTick - startTick) >= -50;
 }
+
+// 開始できなかった理由を、サーバーへ送る短い符号にする（start_session_failed_already_active など。40字以内、小文字・数字・_ だけ）。
+//  - failedNow: 今回の開始で Failed になったか（StartFailedAfter）。false なら、状態を変えずに断られた（トレーニング MOD からの切り替えが済んでいない、など）= not_ready
+//  - fromConsole: Revival の画面に出たエラーの文か。文の中身は送らない（アドレスなどが入ることがあるため）= console_error
+//  - 知らない文は other。文そのものは、どの場合も送らない（ログには残る）
+inline std::string StartFailDetail(bool failedNow, const char* error, bool fromConsole)
+{
+    struct Known { const char* part; const char* code; };
+    static const Known kKnown[] = {
+        {"Session already active", "already_active"},
+        {"session start already in progress", "start_running"},
+        {"start canceled", "canceled"},
+        {"Could not start the netplay worker", "worker"},
+        {"launcher is still exiting", "launcher_exiting"},
+        {"Tournament cleanup", "tournament"},
+        {"Protocol setup failed", "protocol"},
+        {"IPC setup failed", "ipc"},
+        {"EfzRevival.dll unavailable", "dll_missing"},
+        {"Unsupported EfzRevival.dll", "dll_unsupported"},
+        {"EfzRevival.ini write failed", "ini_write"},
+        {"failed to get self module path", "module_path"},
+        {"CreateProcess(EfzRevival.exe) failed", "create_process"},
+        {"injection failed", "inject"},
+        {"IAT patch failed", "iat_patch"},
+        {"console capture worker", "helper_capture"},
+        {"Failed to resume", "helper_resume"},
+        {"process-exit watcher", "helper_watch"},
+        {"process ended during", "helper_exited"},
+        {"Invalid Revival netplay session address", "bad_address"},
+    };
+    std::string code = "other";
+    if (!failedNow) { code = "not_ready"; }
+    else if (fromConsole) { code = "console_error"; }
+    else
+    {
+        const std::string text = error != nullptr ? error : "";
+        for (const Known& k : kKnown) { if (text.find(k.part) != std::string::npos) { code = k.code; break; } }
+    }
+    return "start_session_failed_" + code;
+}
 }

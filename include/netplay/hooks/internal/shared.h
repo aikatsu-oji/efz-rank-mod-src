@@ -316,6 +316,8 @@ void RunTransitionFadeOut(uint32_t screenContext, int baseVolume, int volumeAdju
 void RunTransitionFadeIn(uint32_t screenContext);
 bool LoadTitleAssets(uint32_t screenContext);
 bool LoadNetplayAssets(uint32_t screenContext);
+bool AssetsFailedByDevice();        // 直前の読み込みの失敗は、画面の装置が使えなかったため（ファイルが無いのではない）
+void RetryTitleAssetsIfPending(uint32_t screenContext);   // 装置が使えずに読めなかったタイトルの画像を、読み直す
 void LoadNetplayMenuSettingsFromIni();
 void SaveNetplayJoinAddressToIni();
 void SaveNetplayNicknameToIni(const std::string& nickname);   // write Network.Name in EfzRevival.ini and use it as the menu nickname

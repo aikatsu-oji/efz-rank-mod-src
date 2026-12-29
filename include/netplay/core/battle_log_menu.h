@@ -114,6 +114,7 @@ void LeaveMenu();
 bool ShutdownRenderOverlay();
 bool EnsureGameplayOverlayHook();
 // Draws one frame by ourselves (clear + EndScene, which draws our overlay + Present) when the battle update is held still for the menu. Returns false if no device is known yet.
+bool WaitForGameDevice(uint32_t screenContext, uint32_t waitMs);   // 描画装置が失われていたら、作り直しを促して待つ。使えるなら true
 bool RenderFrozenFrame();
 
 std::string BuildRowLabel(netplay::menu::NetplayMenuAction action);

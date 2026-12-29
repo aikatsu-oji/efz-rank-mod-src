@@ -1146,14 +1146,32 @@ namespace
 {
 IDirect3DDevice9* g_videoDevice = nullptr;   // Render が、描く直前に入れる（動画・キャラ画像のテクスチャ用）
 
-// ---- 称号のプレート画像（480x96）。称号の文字から画像を引き、描ける状態なら、文字の代わりに描く。まだ無ければ false（呼ぶ側は文字で出す）
+// ---- 画像を取っている間の印。画像と同じ場所を取っておき、そこに回るアイコンを描く（取れたとき、周りがずれない）。本物のテクスチャではないので、AddImage に渡さないこと
+char g_loadingMark = 0;
+void* LoadingTex() { return &g_loadingMark; }
+// a〜b の中央に、回るアイコン（薄い輪と、その上を回る弧）
+void DrawLoading(ImDrawList* dl, const ImVec2& a, const ImVec2& b, float alpha = 1.0f)
+{
+    const float side = (std::min)(b.x - a.x, b.y - a.y), r = side * 0.30f, th = (std::max)(1.5f, side * 0.075f);
+    if (r < 2.0f) { return; }
+    const ImVec2 c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+    const float t = static_cast<float>(GetTickCount64() % 900) / 900.0f * 6.2831853f;
+    auto col = [&](int cr, int cg, int cb, float o) { return IM_COL32(cr, cg, cb, static_cast<int>(255.0f * o * alpha)); };
+    dl->AddCircle(c, r, col(0, 8, 30, 0.45f), 28, th + 2.0f);      // 明るい地の上でも見えるように
+    dl->AddCircle(c, r, col(150, 185, 235, 0.45f), 28, th);
+    dl->PathArcTo(c, r, t, t + 1.7f, 14);
+    dl->PathStroke(col(255, 255, 255, 1.0f), 0, th);
+}
+
+// ---- 称号のプレート画像（480x96）。称号の文字から画像を引き、描ける状態なら、文字の代わりに描く。取っている間は LoadingTex()。無ければ nullptr（呼ぶ側は文字で出す）
 void* PlateTex(const std::string& titleText)
 {
     if (titleText.empty() || g_videoDevice == nullptr) { return nullptr; }
     const std::string id = netplay::title_plate::IdForText(titleText);
     if (id.empty()) { return nullptr; }
     int w = 0, h = 0;
-    return netplay::title_plate::Get(g_videoDevice, id, &w, &h);
+    void* const tex = netplay::title_plate::Get(g_videoDevice, id, &w, &h);
+    return tex == nullptr && netplay::title_plate::Loading(id) ? LoadingTex() : tex;
 }
 constexpr float kPlateAspect = 5.0f;   // 幅 / 高さ
 // 高さ h で、(x, y) を左上にして描く。maxW を超えるときは、縦横比を保って縮め、上下の中央に寄せる。描いた幅を返す（描けないときは 0）
@@ -1164,6 +1182,7 @@ float DrawPlate(ImDrawList* dl, const std::string& titleText, float x, float y, 
     float w = h * kPlateAspect, hh = h;
     if (maxW > 0.0f && w > maxW) { w = maxW; hh = w / kPlateAspect; }
     const float yy = y + (h - hh) * 0.5f;
+    if (tex == LoadingTex()) { DrawLoading(dl, ImVec2(x, yy), ImVec2(x + w, yy + hh)); return w; }
     dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(tex)), ImVec2(x, yy), ImVec2(x + w, yy + hh));
     return w;
 }
@@ -1219,6 +1238,7 @@ void* RankTex(const std::string& s, std::string* rest, float drawH = 0.0f)
         {
             int w = 0, h = 0;
             void* tex = netplay::title_plate::Get(g_videoDevice, id, &w, &h, drawH);
+            if (tex == nullptr && netplay::title_plate::Loading(id)) { tex = LoadingTex(); }
             if (tex != nullptr && rest != nullptr) { *rest = end < s.size() ? s.substr(end + 1) : std::string(); }
             return tex;
         }
@@ -1253,7 +1273,8 @@ void RankText(ImDrawList* dl, ImFont* font, float size, const ImVec2& pos, ImU32
     void* tex = RankTex(s, &rest, size * kRankLineK);
     if (tex == nullptr) { put(pos.x, s); return; }
     const float h = size * kRankLineK, w = h * kRankAspect, y = pos.y + (size - h) * 0.5f;
-    dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(tex)), ImVec2(pos.x, y), ImVec2(pos.x + w, y + h), ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, (col >> IM_COL32_A_SHIFT) & 0xFF));
+    if (tex == LoadingTex()) { DrawLoading(dl, ImVec2(pos.x, y), ImVec2(pos.x + w, y + h), static_cast<float>((col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f); }
+    else dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(tex)), ImVec2(pos.x, y), ImVec2(pos.x + w, y + h), ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, (col >> IM_COL32_A_SHIFT) & 0xFF));
     put(pos.x + w + size * 0.25f, rest);
 }
 // 成立の知らせの「VS [称号] 名前  段位」
@@ -3693,7 +3714,7 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
     LARGE_INTEGER qpNow = {};
     QueryPerformanceCounter(&qpNow);
     const double t = s_qpf.QuadPart > 0 ? static_cast<double>(qpNow.QuadPart - s_qp0.QuadPart) / static_cast<double>(s_qpf.QuadPart) : static_cast<double>(GetTickCount64()) / 1000.0;
-    const int target = info.rmMineState >= 1 ? info.rmMineState - 1 : info.selected;
+    const int target = info.rmMineState == 1 ? 0 : info.rmMineState >= 2 ? (std::max)(1, info.selected) : info.selected;
     if (t - s_last > 0.5 || t < s_last) { s_first = t; s_sel = static_cast<float>(target); }
     {
         // 診断: カードを、実際に描いているか（出てから3秒間、1秒ごとに）。「確認画面が出ない」の切り分け用
@@ -3818,8 +3839,8 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
     const float qs = fit(16.0f * u, info.title, cw - pad * 2.0f - stateW - 26.0f * u);
     text(qs, x0 + pad, rowY + 9.0f * u - qs * 0.5f, ink, info.title);
 
-    // ボタン（続ける・やめるの2つ。決着後は、やめるだけ）
-    const float by = y0 + 38.0f * u, bh = 38.0f * u, gap = 12.0f * u, bw = (cw - pad * 2.0f - gap) * 0.5f, bx0 = info.buttonCount == 1 ? (W - bw) * 0.5f : x0 + pad, br = bh * 0.5f;
+    // ボタン（続ける・やめる・探索もやめる。決着後は、続けるが無い。探索が OFF なら、探索もやめるは出ない）
+    const float by = y0 + 38.0f * u, bh = 38.0f * u, gap = 12.0f * u, bw = info.buttonCount >= 3 ? (cw - pad * 2.0f - gap * 2.0f) / 3.0f : (cw - pad * 2.0f - gap) * 0.5f, bx0 = info.buttonCount == 1 ? (W - bw) * 0.5f : x0 + pad, br = bh * 0.5f;
     const bool locked = info.rmMineState >= 1 || info.rmPeerState == 2;   // もう選べない
     for (int i = 0; i < info.buttonCount; ++i)
     {
@@ -3870,6 +3891,26 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
     text(hs, W * 0.5f - width(hs, info.hint) * 0.5f, ty + 13.0f * u, sub, info.hint);
 }
 
+// 成立の窓の上の札: ランクマッチ（金）／フリーマッチ（水色）。色だけでなく、文字でも分かるようにする
+struct ModeColors { ImU32 back, edge, edge2, tag, tagText; };
+ModeColors MatchModeColors(const netplay::ranked_menu::DialogInfo& info)
+{
+    if (info.modeTag.empty()) { return {IM_COL32(26, 8, 60, 246), IM_COL32(200, 105, 255, 255), IM_COL32(120, 60, 200, 155), 0, 0}; }
+    if (info.modeRanked) { return {IM_COL32(44, 18, 34, 248), IM_COL32(255, 196, 64, 255), IM_COL32(190, 120, 40, 160), IM_COL32(255, 196, 64, 255), IM_COL32(52, 24, 8, 255)}; }
+    return {IM_COL32(8, 30, 62, 248), IM_COL32(92, 206, 255, 255), IM_COL32(40, 120, 190, 160), IM_COL32(92, 206, 255, 255), IM_COL32(6, 28, 56, 255)};
+}
+void DrawModeTag(const netplay::ranked_menu::DialogInfo& info, ImDrawList* dl, ImFont* font, float size, float cx, float boxTop)
+{
+    if (info.modeTag.empty()) { return; }
+    const ModeColors c = MatchModeColors(info);
+    const float w = font->CalcTextSizeA(size, FLT_MAX, 0.0f, info.modeTag.c_str()).x, padX = size * 0.9f, padY = size * 0.18f;
+    const ImVec2 a(cx - w * 0.5f - padX, boxTop - size - padY * 2.0f + 1.0f), b(cx + w * 0.5f + padX, boxTop + 1.0f);
+    dl->AddRectFilled(ImVec2(a.x - 2.0f, a.y - 2.0f), ImVec2(b.x + 2.0f, b.y), IM_COL32(10, 12, 24, 220), 6.0f, ImDrawFlags_RoundCornersTop);
+    dl->AddRectFilled(a, b, c.tag, 5.0f, ImDrawFlags_RoundCornersTop);
+    dl->AddText(font, size, ImVec2(cx - w * 0.5f + 0.6f, a.y + padY), c.tagText, info.modeTag.c_str());   // 0.6 ずらして重ねて、太く
+    dl->AddText(font, size, ImVec2(cx - w * 0.5f, a.y + padY), c.tagText, info.modeTag.c_str());
+}
+
 void DrawRankedDialog()
 {
     if (netplay::video_player::IsActive()) { DrawVideoPlayer(); return; }
@@ -3912,7 +3953,8 @@ void DrawRankedDialog()
         const ImVec2 p0(cx - boxW * 0.5f, H * 0.91f - boxH);
         const ImVec2 p1(cx + boxW * 0.5f, H * 0.91f);
         dl->AddRectFilled(p0, p1, IM_COL32(10, 16, 28, 200), 3.0f);
-        dl->AddRect(p0, p1, IM_COL32(150, 170, 200, 210), 3.0f, 0, 1.2f);
+        dl->AddRect(p0, p1, info.modeTag.empty() ? IM_COL32(150, 170, 200, 210) : MatchModeColors(info).edge, 3.0f, 0, 1.2f);
+        DrawModeTag(info, dl, font, base * 0.62f, cx, p0.y);
         dl->AddText(font, fs, ImVec2(cx - tw * 0.5f, p0.y + padY), IM_COL32(255, 255, 255, 255), info.title.c_str());
         if (hs > 0.0f)
         {
@@ -3949,9 +3991,11 @@ void DrawRankedDialog()
         contentH = (std::max)(contentH, numSz);
         const float by1 = H * 0.91f, by0 = by1 - contentH - padV * 2.0f;   // 下端は、91%（一番下のゲージには、かぶらない）
         const ImVec2 p0(bx0, by0), p1(bx1, by1);
-        dl->AddRectFilled(p0, p1, IM_COL32(22, 6, 52, 250), 4.0f);
-        dl->AddRect(p0, p1, IM_COL32(210, 120, 255, 255), 4.0f, 0, 2.6f);
-        dl->AddRect(ImVec2(p0.x + 4.0f, p0.y + 4.0f), ImVec2(p1.x - 4.0f, p1.y - 4.0f), IM_COL32(120, 60, 200, 160), 3.0f, 0, 1.0f);
+        const ModeColors mc = MatchModeColors(info);
+        dl->AddRectFilled(p0, p1, mc.back, 4.0f);
+        dl->AddRect(p0, p1, mc.edge, 4.0f, 0, 2.6f);
+        dl->AddRect(ImVec2(p0.x + 4.0f, p0.y + 4.0f), ImVec2(p1.x - 4.0f, p1.y - 4.0f), mc.edge2, 3.0f, 0, 1.0f);
+        DrawModeTag(info, dl, font, base * 1.05f, (bx0 + bx1) * 0.5f, by0);
         const float midY = (by0 + by1) * 0.5f;
         if (info.countdown >= 0)
         {
@@ -4038,9 +4082,11 @@ void DrawRankedDialog()
     const float top = compact ? H * 0.215f : (H * 0.5f - contentH * 0.5f - pad);   // 箱の上端
     const ImVec2 p0(cx - contentW * 0.5f - pad, top);
     const ImVec2 p1(cx + contentW * 0.5f + pad, top + contentH + pad * 2.0f);
-    dl->AddRectFilled(p0, p1, IM_COL32(30, 10, 70, 242), 4.0f);
-    dl->AddRect(ImVec2(p0.x - 3.0f, p0.y - 3.0f), ImVec2(p1.x + 3.0f, p1.y + 3.0f), IM_COL32(120, 60, 200, 150), 5.0f, 0, 1.2f);
-    dl->AddRect(p0, p1, IM_COL32(190, 90, 255, 255), 4.0f, 0, 2.5f);
+    const ModeColors mc = MatchModeColors(info);
+    dl->AddRectFilled(p0, p1, mc.back, 4.0f);
+    dl->AddRect(ImVec2(p0.x - 3.0f, p0.y - 3.0f), ImVec2(p1.x + 3.0f, p1.y + 3.0f), mc.edge2, 5.0f, 0, 1.2f);
+    dl->AddRect(p0, p1, mc.edge, 4.0f, 0, 2.5f);
+    DrawModeTag(info, dl, font, base * 1.25f * k, cx, p0.y);
 
     float y = p0.y + pad;
     if (info.countdown >= 0)
@@ -4471,7 +4517,12 @@ void Render(IDirect3DDevice9* device)
             mod::Log("overlay reset: device state 0x%08X -> 0x%08X", static_cast<unsigned>(s_lastCooperative), static_cast<unsigned>(cooperative));
             s_lastCooperative = cooperative;
         }
-        if (cooperative != D3D_OK) return;
+        if (cooperative != D3D_OK)
+        {
+            // 失われた: 作り直し（Reset）を邪魔しないよう、持っている資源を放す。次に描くときに作り直される
+            if (HasImGuiContext() && g_device == device) { ImGui_ImplDX9_InvalidateDeviceObjects(); }
+            return;
+        }
     }
 
     // ふだんは、ゲームの 640x480 の面に描く（そのあと、ゲームが、窓の大きさへ引き伸ばす）。

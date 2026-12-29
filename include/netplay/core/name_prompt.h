@@ -20,4 +20,17 @@ bool AskCode(std::string* codeUtf8);
 // 初めての登録で使う名前（窓は出さない）: EfzRevival.ini の Name。空なら "EfzPlayer"。制御文字は除き、20 文字まで。
 // 環境変数 EFZ_RANK_TEST_NAME があれば、それ（自動試験用）。
 std::string AutoName();
+
+// 入力窓（名前・引き継ぎコード）に文字を打っている間 true。閉じるのに使った Enter / Esc / スペースを離すまでも true。
+// この間は、打った文字を、ゲームやショートカットの操作として扱わないこと（窓は同じプロセスなので、「ゲームが手前」の判定だけでは区別できない）。
+bool Typing();
+
+// 引き継ぎの確認などの小窓（MessageBox）を出している間も、同じ扱いにする。出す前に作り、閉じたら壊す。
+struct OpenScope
+{
+    OpenScope();
+    ~OpenScope();
+    OpenScope(const OpenScope&) = delete;
+    OpenScope& operator=(const OpenScope&) = delete;
+};
 }

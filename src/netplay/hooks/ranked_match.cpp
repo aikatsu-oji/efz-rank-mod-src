@@ -285,6 +285,13 @@ std::string DescribeHostListenerTimeout(const netplay::bridge::HostListenerObser
     return detail;
 }
 
+// 開始できなかった理由の符号（サーバーのログに残る）
+std::string StartFailReason(const netplay::bridge::NetbridgeStatus& st, bool failedNow)
+{
+    const bool console = st.consoleErrorText[0] != 0 && std::strcmp(st.errorMsg, st.consoleErrorText) == 0;
+    return ranked::StartFailDetail(failedNow, st.errorMsg, console);
+}
+
 void RaiseAbort(const char* reason, const char* log)
 {
     mod::Log("ranked_match: abort (%s) reason=%s", log, reason);
@@ -676,8 +683,9 @@ void Tick()
         if (!started)
         {
             const auto st = netplay::bridge::GetStatus();
-            mod::Log("ranked_match: StartSession failed: %s", st.errorMsg);
-            RaiseAbort("self", "start_session_failed");
+            const bool failedNow = ranked::StartFailedAfter(st.phase, st.phaseTick, g.startCallTick);   // 古い失敗の文が残っているだけのことがある
+            mod::Log("ranked_match: StartSession failed: %s (set by this start=%d)", st.errorMsg, failedNow ? 1 : 0);
+            RaiseAbort("self", StartFailReason(st, failedNow).c_str());
             return;
         }
         if (host) { SetState(State::HostWaitListener); }
@@ -695,8 +703,8 @@ void Tick()
             if (ranked::StartFailedAfter(stw.phase, stw.phaseTick, g.startCallTick))
             {
                 mod::Log("ranked_match: the game could not start our session (%s)", stw.errorMsg);
-                (void)DescribeHostListenerTimeout(obs, now - g.stateTick);   // the same diagnosis lines (bridge phase, observation, UDP 10800 owner, process counts); the detail below stays "start_session_failed"
-                RaiseAbort("self", "start_session_failed");
+                (void)DescribeHostListenerTimeout(obs, now - g.stateTick);   // the same diagnosis lines (bridge phase, observation, UDP 10800 owner, process counts); the detail below says why the start failed
+                RaiseAbort("self", StartFailReason(stw, true).c_str());
                 return;
             }
         }

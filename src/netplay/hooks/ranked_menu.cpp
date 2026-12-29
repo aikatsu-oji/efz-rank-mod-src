@@ -23,6 +23,7 @@
 #include "netplay/core/video_player.h"
 #include "netplay/core/title_plate.h"
 #include "ranked/auto_restart.h"
+#include "mod_version.h"
 #include "ranked/chat_phrases.h"
 #include "ranked/between_sync.h"
 #include "ranked/news.h"
@@ -170,6 +171,8 @@ std::string SearchLabel(const std::string& m)
 {
     return m == "both" ? "RANKED + FREE" : m == "free" ? "FREE" : "RANKED";
 }
+// リザルトに「探索もやめる」を出すか: 対戦のあと、探し直すことになっている（スイッチが ON）とき
+bool CanStopSearchLocked() { return std::getenv("EFZ_PREVIEW_BETWEEN") != nullptr || !WantMode().empty(); }
 std::string g_pendingMode;                  // つながったら、すぐ探す（"ranked" / "free"）
 std::string g_serverUrl;
 std::string g_onlineText;               // g_mutex で守る。空 = 不明
@@ -348,7 +351,8 @@ const bool g_previewTopRanks = std::getenv("EFZ_PREVIEW_TOP_RANKS") != nullptr; 
 const int g_previewBetween = std::getenv("EFZ_PREVIEW_BETWEEN") != nullptr ? std::atoi(std::getenv("EFZ_PREVIEW_BETWEEN")) : 0;
 // 試験用: 見本のカードが出て 1.5 秒たったら、ゲームの更新を止める（相手が居なくなって画面を残している状態の、入力と描画を、1台で確かめる）。
 const int g_previewFreeze = std::getenv("EFZ_PREVIEW_FREEZE") != nullptr ? std::atoi(std::getenv("EFZ_PREVIEW_FREEZE")) : 0;
-int g_betweenSel = 0;            // 1本ごとの「続ける／やめる」: 0 = 続ける、1 = やめる
+int g_betweenSel = 0;            // リザルトの選択: 0 = 続ける、1 = 対戦をやめる、2 = 対戦をやめて、探索もやめる（「やめる」だけのカードでは、0 も 1 と同じ）
+bool g_stopSearchPressed = false; // 「探索もやめる」を押した（対戦の後始末が済むまで）
 std::string g_betweenMe;         // 自分の表示名（画面を出している間だけ持つ。毎フレーム、設定を読まない）
 uint64_t g_betweenShownMs = 0;   // この画面が出た時刻（出た直後の押しっぱなしで、答えてしまわない）
 std::string g_dialogMatchId;
@@ -362,9 +366,12 @@ uint64_t NowMs()
 void EnsureBridgeLocked();
 
 // アドレスの取得が終わったら（または、取れないと分かったら）、保留していた「探す」を出す。g_mutex を持って呼ぶこと。
+std::atomic<bool> g_restartHold{false};     // 新しい版の取り込みが済んでいて、いま再起動できる: 古い版のまま探し始めない（MaybeRestartForUpdate が決める）
+
 void TrySearchLocked()
 {
     if (g_pendingMode.empty() || g_session.View(NowMs()).phase != ranked::SessionPhase::Connected) { return; }
+    if (g_restartHold.load()) { return; }   // 再起動のあとに、新しい版で探す
     // 設定（6）・リプレイ選択（8）の画面では、探さない（成立しても、この2つの画面からは NETPLAY メニューへ戻れず、相手を待たせて中断になる）。
     // 画面を出ると、保留しているモード（g_pendingMode）で、探し直す。
     if (ranked::LeaveScreenStuck(static_cast<int>(netplay::bridge::frontend_return::CaptureFrontendContext().rawScreen))) { return; }
@@ -662,6 +669,12 @@ void DriveMatchLocked()
         }
         g_matchBegun = false;
         g_leaveRequested = false;   // 次の対戦のために、戻す
+        if (g_stopSearchPressed)
+        {
+            g_stopSearchPressed = false;
+            g_localNotice = netplay::i18n::Tr("Search stopped");
+            g_localNoticeUntilMs = NowMs() + 8000;
+        }
         const bool hadGame = netplay::ranked_match::Active() || inMatchScreen;
         bool recoveryStarted = false;
         if (hadGame)
@@ -676,6 +689,8 @@ void DriveMatchLocked()
         if (!g_pageOpen && g_client != nullptr && WantMode().empty())
         {
             // ページを開いていなくて、スイッチも OFF: 接続も閉じる（スイッチが ON の間は、つなぎ続けて、探索を続ける）
+            // 先に、たまっている知らせ（match.leave・match.abort）を渡す。渡さずに閉じると、サーバーには「切断」に見え、途中で切れた 1 本が記録に残る
+            for (const std::string& out : g_session.TakeOutbox()) { g_client->Send(out); }
             g_client->Stop();
             g_session.Reset();
         }
@@ -854,7 +869,9 @@ void __fastcall HookedProcessInput(int* gameSystem, void* /*edx*/)
                          g_panelOpen ? 1 : 0, g_hasDialog.load() ? 1 : 0);
             }
         }
-        if (g_inputBlocked.load() || NowMs() < g_blockHoldUntilMs.load() || trial::runtime::BlocksGameInput())   // 毎回、その場で判定（閉じたら、0.4秒で必ず解除される）
+        if (g_inputBlocked.load() || NowMs() < g_blockHoldUntilMs.load() || trial::runtime::BlocksGameInput()
+            || (!netplay::ranked_match::Active() && !netplay::hooks::IsOnlineSimulationUiSuspended() && netplay::name_prompt::Typing()))   // 対戦中は消さない: この欄には相手の入力も入っていて、片方の PC だけで消すと、同期が崩れる
+            // 毎回、その場で判定（閉じたら、0.4秒で必ず解除される）
         {
             for (int i = 12; i <= 23; ++i) { b[i] = 0; }
         }
@@ -946,7 +963,7 @@ bool ForegroundIsThisProcess()
     if (fg == nullptr) { return false; }
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
-    return pid == GetCurrentProcessId();
+    return pid == GetCurrentProcessId() && !netplay::name_prompt::Typing();   // 名前の入力窓に打っている文字は、操作として読まない（パッドも）
 }
 
 // XInput のコントローラー（Xbox 系）。つながっていなければ、何も起きない。DirectInput のパッド・アケコンは、
@@ -1051,14 +1068,31 @@ void HandleDialogKeysLocked()
     const bool escDlg = g_escDialog.exchange(false);   // Esc は、ダイアログの「キャンセル」と同じ
     const bool eOk = ok && !g_okDown, eNo = (no && !g_noDown) || escDlg;
     g_f2Down = f2; g_upDown = upAny; g_downDown = downAny; g_okDown = ok; g_noDown = no;
-    const bool previewBetween = g_previewBetween != 0 && netplay::ranked_match::ResultHeld() && !netplay::ranked_match::PreviewReleased();
+    const bool previewBetween = g_previewBetween != 0 && !netplay::ranked_match::PreviewReleased() && (netplay::ranked_match::ResultHeld() || (g_previewTopRanks && !g_panelOpen));
     const bool finalCard = netplay::ranked_match::FinalOpen() && netplay::ranked_match::ResultHeld();
     if (netplay::ranked_match::BetweenGames() || previewBetween || finalCard)
     {
+        // 「対戦をやめる」だけのカードでの上下: 「対戦をやめる」←→「探索もやめる」（探索のスイッチが ON のときだけ）
+        const auto moveQuitOnly = []() { if (CanStopSearchLocked()) { g_betweenSel = g_betweenSel == 2 ? 1 : 2; } };
+        const auto stopIfChosen = []() {
+            if (g_betweenSel != 2 || !CanStopSearchLocked()) { return; }
+            g_stopSearchPressed = true;
+            SetWantFromMode(std::string());   // スイッチを OFF にする = 対戦のあとに、探し直さない
+            g_pendingMode.clear();
+            mod::Log("ranked_menu: result card - stop searching (switch off)");
+        };
         // この PC の入力だけを見る（ゲームの入力欄には、相手の入力も入っているので、使わない）
         static bool s_up = false, s_down = false, s_ok = false;
         bool lu = false, ld = false, lo = false;
         netplay::key_ini::LocalMenuKeys(&lu, &ld, &lo);
+        {
+            // 画面が一瞬止まると、控えが古くなって「離した」に見え、戻ったときに、押しっぱなしが「押し直し」になる（1回押しただけで、2つ動く）。
+            // 短い途切れ（0.8 秒まで）の間は、方向は、途切れる前の値のままにする
+            static bool s_gameUp = false, s_gameDown = false;
+            const uint32_t age = netplay::key_ini::LocalMenuKeysAgeMs();
+            if (fg && age > 200u && age <= 800u) { lu = s_gameUp; ld = s_gameDown; }
+            s_gameUp = lu; s_gameDown = ld;
+        }
         const bool bu = key(VK_UP) || key(VK_LEFT) || pad.up || pad.left || (fg && lu), bd = key(VK_DOWN) || key(VK_RIGHT) || pad.down || pad.right || (fg && ld), bo = key(VK_RETURN) || key('Z') || pad.a || (fg && lo);
         // 対戦の終わりの連打・押しっぱなしを、答えにしない: 決定は、決定のボタンが、一度、0.6 秒、離されてから受け付ける。
         // 方向は、押し直し（離れた → 押した）だけを見る。カードが出てから 0.7 秒は、見ない。
@@ -1086,25 +1120,33 @@ void HandleDialogKeysLocked()
         s_up = bu; s_down = bd; s_ok = bo;
         if (previewBetween)
         {
-            if (eUp || eDown) { g_betweenSel = 1 - g_betweenSel; }
-            if (eOk) { mod::Log("ranked_menu: preview - confirmed (sel=%d)", g_betweenSel); netplay::ranked_match::ReleasePreview(); }
+            if (g_previewBetween == 3 || g_previewBetween >= 6) { if (eUp || eDown) { moveQuitOnly(); } }
+            else if (eUp || eDown) { g_betweenSel = (g_betweenSel + (eDown ? 1 : 2)) % 3; }
+            if (eOk) { mod::Log("ranked_menu: preview - confirmed (sel=%d)", g_betweenSel); stopIfChosen(); netplay::ranked_match::ReleasePreview(); }
             return;
         }
         if (finalCard)
         {
-            if (eOk) { mod::Log("ranked_menu: final card - leaving by input"); g_leaveRequested = true; netplay::ranked_match::FinalLeave(); }
+            if (eUp || eDown) { moveQuitOnly(); }
+            if (eOk) { mod::Log("ranked_menu: final card - leaving by input"); stopIfChosen(); g_leaveRequested = true; netplay::ranked_match::FinalLeave(); }
             return;
         }
         // 1本が終わって試合が続く: リザルト画面で、「続ける／対戦をやめる」を聞く。時間切れは、やめる
         const uint64_t nowMs = NowMs();
         if (g_betweenShownMs == 0) { g_betweenShownMs = nowMs; g_betweenSel = 0; g_leaveRequested = false; }
         const bool grace = nowMs - g_betweenShownMs < 700;   // 出た直後は、押しっぱなしの入力を、答えにしない
-        if (!grace && netplay::ranked_match::BetweenMine() == ranked::kBetweenChoosing && (eUp || eDown)) { g_betweenSel = 1 - g_betweenSel; }
+        if (!grace && netplay::ranked_match::BetweenMine() == ranked::kBetweenChoosing && (eUp || eDown) && netplay::ranked_match::BetweenPeer() != ranked::kBetweenQuit)
+        {
+            const int count = CanStopSearchLocked() ? 3 : 2;
+            g_betweenSel = (g_betweenSel + (eDown ? 1 : count - 1)) % count;
+        }
         const int mine = netplay::ranked_match::BetweenMine(), peer = netplay::ranked_match::BetweenPeer();
+        if ((mine == ranked::kBetweenQuit || peer == ranked::kBetweenQuit) && !g_leaveRequested && !grace && (eUp || eDown)) { moveQuitOnly(); }
         // 「対戦をやめる」しか選べない状態（時間切れで、やめた扱いになった／相手がやめた）: 押すまで、画面は残る。押したら、対戦の終わりと同時に戻る
         if ((mine == ranked::kBetweenQuit || peer == ranked::kBetweenQuit) && !g_leaveRequested && !grace && eOk)
         {
             mod::Log("ranked_menu: between games - quit pressed on the quit-only card (mine=%d peer=%d)", mine, peer);
+            stopIfChosen();
             g_leaveRequested = true;
         }
         if (mine == ranked::kBetweenQuit)
@@ -1128,8 +1170,9 @@ void HandleDialogKeysLocked()
             const bool timeUp = netplay::ranked_match::BetweenSecondsLeft() <= 0;
             if (timeUp || (!grace && eOk))
             {
-                const bool quit = timeUp || g_betweenSel == 1;
-                if (quit) { g_betweenSel = 1; }
+                const bool quit = timeUp || g_betweenSel >= 1;
+                if (timeUp) { if (g_betweenSel == 0) { g_betweenSel = 1; } }   // 時間切れで、探索まで切ることはしない。「探索もやめる」を選んでいたら、そのまま（直後の決定で、別のボタンを押したことにしない）
+                else { stopIfChosen(); }
                 if (quit && !timeUp) { g_leaveRequested = true; }   // 自分で押した: 対戦が終わりしだい、戻る。時間切れは、相手に「やめた」と伝えるだけで、画面は残す
                 mod::Log("ranked_menu: between games - %s (timeout=%d)", quit ? "QUIT" : "CONTINUE", timeUp ? 1 : 0);
                 netplay::ranked_match::BetweenChoose(quit);
@@ -2660,7 +2703,9 @@ void UpdateDialogLocked()
         b.buttons[0] = netplay::i18n::Tr("Continue");
         b.buttons[1] = netplay::i18n::Tr("Quit the match");
         b.buttonCount = 2;
-        b.selected = g_betweenSel;
+        const bool canStop = g_previewBetween != 0 || g_stopSearchPressed || CanStopSearchLocked();   // 探索のスイッチが ON のときだけ、「探索もやめる」を出す
+        if (canStop) { b.buttons[2] = netplay::i18n::Tr("Stop searching too"); b.buttonCount = 3; }
+        b.selected = (std::min)(g_betweenSel, b.buttonCount - 1);
         b.countdown = g_previewBetween != 0 ? 20 - static_cast<int>((now / 1000) % 20) : netplay::ranked_match::BetweenSecondsLeft();
         b.hint = netplay::i18n::Tr("Arrows: select   Enter / Z: confirm   (time up = quit)");
         if (g_previewBetween != 0) { b.rmMine = 1; b.rmTheirs = 0; b.rmOpp = "EFZ_bot"; }
@@ -2736,16 +2781,19 @@ void UpdateDialogLocked()
                     : netplay::i18n::Tr(b.rmMine > b.rmTheirs ? "Match over: you won" : "Match over: you lost");
             b.detail.clear();
             b.buttons[0] = netplay::i18n::Tr("Quit the match");
-            b.buttonCount = 1;
-            b.selected = 0;
+            b.buttons[1] = b.buttons[2];
+            b.buttons[2].clear();
+            b.buttonCount = canStop ? 2 : 1;
+            b.selected = canStop && g_betweenSel == 2 ? 1 : 0;
             b.rmMineState = ranked::kBetweenChoosing;
             b.rmPeerState = ranked::kBetweenUnknown;
             b.rmPeerNote.clear();
             b.rmMineNote.clear();
             b.rmLeftMs = 0;
             b.countdown = -1;
-            b.hint = netplay::i18n::Tr("Enter / Z: confirm");
+            b.hint = netplay::i18n::Tr(canStop ? "Arrows: select   Enter / Z: confirm" : "Enter / Z: confirm");
         }
+        if (canStop && g_betweenSel == 2 && !b.hint.empty()) { b.hint = netplay::i18n::Tr("Ends the match and does not look for the next opponent"); }
         g_dialog = b;
         g_hasDialog = true;
         g_dialogUp = true;
@@ -2829,14 +2877,23 @@ void UpdateDialogLocked()
     const bool overlayOnPage = v.phase == ranked::SessionPhase::Found || v.phase == ranked::SessionPhase::Accepted
         || v.phase == ranked::SessionPhase::Starting;
     if (g_pageOpen && !overlayOnPage) { has = false; }
+    // ランクかフリーか: 成立・承諾待ち・接続中・「見つかりました」の知らせの窓の上に、札を出す（枠の色も変える）
+    const auto setMode = [](DialogInfo* x, const std::string& mode) {
+        if (mode != "ranked" && mode != "free") { return; }
+        x->modeRanked = mode == "ranked";
+        x->modeTag = netplay::i18n::Tr(x->modeRanked ? "Ranked Match" : "Free Match");
+    };
+    if (has && (overlayOnPage || d.banner)) { setMode(&d, v.offer.mode); }
     if (g_previewOffer && v.phase != ranked::SessionPhase::Found && v.phase != ranked::SessionPhase::Accepted)
     {
+        static const bool s_previewFree = std::getenv("EFZ_PREVIEW_OFFER_FREE") != nullptr;   // 見本を、フリーマッチの成立にする
         // 見本（確認用）: 対戦は成立していない。数字は、12 から 1 まで数え直す
         d = DialogInfo();
+        setMode(&d, s_previewFree ? "free" : "ranked");
         if (!g_previewOpened)
         {
             d.banner = true;
-            d.title = netplay::i18n::Tr("A ranked opponent was found!");
+            d.title = netplay::i18n::Tr(s_previewFree ? "A free-match opponent was found!" : "A ranked opponent was found!");
             d.hint = netplay::i18n::Tr("Tab: Confirm");
             d.countdown = 12 - static_cast<int>((now / 1000) % 12);
             d.buttonCount = 2;   // 帯の描き方（紫の帯＋数字）は、ボタンがある成立のダイアログの一種として扱う
@@ -2849,7 +2906,7 @@ void UpdateDialogLocked()
             g_inputBlocked = true;   // 帯が出ている間も、裏の入力は止める（本物と同じ）
             return;
         }
-        d.title = netplay::i18n::Tr("A ranked opponent was found. Join the match?");
+        d.title = netplay::i18n::Tr(s_previewFree ? "A free-match opponent was found. Join the match?" : "A ranked opponent was found. Join the match?");
         d.detail = "VS [Newcomer] aikatsu_note";
         d.detailRank = "Rank 1";
         if (g_previewTopRanks) { d.detailRank = "永遠"; NoteRankImage(d.detailRank, 22); }
@@ -4198,10 +4255,14 @@ void PostFrameTick()
 
 // After the mod updated itself, the new DLL is used only from the next start: restart the game by itself, but only when
 // nothing is going on (title screen, no match / search / menu open) for a few seconds, and only once per update.
+// When the player is looking for a match on the title screen or the NETPLAY menu, do not wait for a quiet moment: the search is held,
+// a notice is shown for a few seconds, and the new game goes on searching with the same setting. An old version never gets matched that way.
 void MaybeRestartForUpdate()
 {
     static ranked::autorestart::Gate gate;
+    static ranked::autorestart::Gate searchGate;
     static bool s_done = false;
+    g_restartHold = false;
     if (s_done || !netplay::update_check::IsUpdateInstalled()) { return; }
     if (LauncherOwned())
     {
@@ -4247,17 +4308,40 @@ void MaybeRestartForUpdate()
                 netplay::hooks::IsNetplayMenuActive() ? 1 : 0, netplay::hooks::IsInLobby() ? 1 : 0, netplay::key_ini::AnyInputSource());
         }
     }
-    if (!gate.Tick(safe, GetTickCount(), ranked::autorestart::kGraceMs)) { return; }
+    // Searching (or about to): the same conditions, except that the NETPLAY menu may be open, keys may be pressed and the search may be on.
+    std::string searchMode;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        const ranked::SessionPhase now = g_session.View(NowMs()).phase;
+        const bool noMatch = now == ranked::SessionPhase::Offline || now == ranked::SessionPhase::Connecting || now == ranked::SessionPhase::Connected
+            || now == ranked::SessionPhase::Failed || now == ranked::SessionPhase::Queued;
+        const bool canRestart = noMatch && !g_matchBusy.load() && TrialAllowed() && !g_exitRecoveryPending.load()
+            && !netplay::ranked_match::Active() && netplay::ranked_match::ResultsPosted()
+            && !fr2::IsReturningToFrontend() && fr2::CaptureFrontendContext().screen == fr2::ScreenId::Title && !netplay::hooks::IsInLobby();
+        g_restartHold = canRestart;
+        if (canRestart && !g_pageOpen && !g_panelOpen) { searchMode = WantMode(); }
+        if (!searchMode.empty())
+        {
+            if (searchGate.since == 0) { mod::Log("auto-restart: mod %s is installed and a search is on (%s) - restarting before searching", tag.c_str(), searchMode.c_str()); }
+            if (now == ranked::SessionPhase::Queued) { g_session.Cancel(); g_pendingMode = searchMode; }   // leave the queue first: nobody is matched with a game that is about to close
+            g_localNotice = netplay::i18n::Tr("Restarting to use the new version...");
+            g_localNoticeUntilMs = NowMs() + 1000;
+        }
+    }
+    const bool forSearch = searchGate.Tick(!searchMode.empty(), GetTickCount(), ranked::autorestart::kSearchNoticeMs);
+    if (!gate.Tick(safe && searchMode.empty(), GetTickCount(), ranked::autorestart::kGraceMs) && !forSearch) { return; }
 
     wchar_t exe[MAX_PATH * 2] = {};
     const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH * 2 - 1);
     if (n == 0) { s_done = true; mod::Log("auto-restart: cannot find the game exe; not restarting"); return; }
     std::wstring cmd = ranked::autorestart::BuildRelaunchCommand(std::wstring(exe, n), GetCommandLineW());
     SetEnvironmentVariableW(L"EFZ_RANK_RESTARTED", std::wstring(tag.begin(), tag.end()).c_str());   // inherited by the new game
+    SetEnvironmentVariableW(L"EFZ_RANK_RESUME_SEARCH", forSearch ? std::wstring(searchMode.begin(), searchMode.end()).c_str() : nullptr);
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     s_done = true;   // one try per run
+    g_restartHold = false;   // if the new game cannot be started, search with this one
     if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
     {
         mod::Log("auto-restart: could not start the new game (error %lu); staying open", static_cast<unsigned long>(GetLastError()));
@@ -4265,8 +4349,44 @@ void MaybeRestartForUpdate()
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    mod::Log("auto-restart: mod %s installed; restarting the game now", tag.c_str());
+    mod::Log("auto-restart: mod %s installed; restarting the game now%s", tag.c_str(), forSearch ? " (the search goes on after it)" : "");
     TerminateProcess(GetCurrentProcess(), 0);
+}
+
+// The game was restarted for an update while a match was being looked for: go on searching with the same setting, once, from the title screen.
+void ResumeSearchAfterRestart()
+{
+    static bool s_checked = false;
+    static std::string s_mode;
+    static ranked::autorestart::Gate gate;
+    if (!s_checked)
+    {
+        s_checked = true;
+        char mode[16] = {}, restarted[64] = {};
+        const DWORD a = GetEnvironmentVariableA("EFZ_RANK_RESUME_SEARCH", mode, static_cast<DWORD>(sizeof(mode)));
+        const DWORD b = GetEnvironmentVariableA("EFZ_RANK_RESTARTED", restarted, static_cast<DWORD>(sizeof(restarted)));
+        SetEnvironmentVariableA("EFZ_RANK_RESUME_SEARCH", nullptr);
+        if (a > 0 && a < sizeof(mode) && b > 0 && b < sizeof(restarted) && !LauncherOwned())
+        {
+            s_mode = ranked::autorestart::ResumeMode(mode, restarted, netplay::build_info::kVersion);
+        }
+    }
+    if (s_mode.empty()) { return; }
+    namespace fr2 = netplay::bridge::frontend_return;
+    if (!gate.Tick(fr2::CaptureFrontendContext().screen == fr2::ScreenId::Title, GetTickCount(), 1500)) { return; }
+    bool go = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_pageOpen && !g_panelOpen && WantMode().empty() && g_pendingMode.empty())   // the player has not begun to set it by hand
+        {
+            SetWantFromMode(s_mode);
+            g_applyAfterFetch = true;
+            go = true;
+        }
+    }
+    mod::Log("auto-restart: search after the restart (%s) %s", s_mode.c_str(), go ? "resumed" : "left to the player");
+    s_mode.clear();
+    if (go) { StartFetch(); }
 }
 
 void BackgroundTick()
@@ -4275,6 +4395,7 @@ void BackgroundTick()
     EnsureInputHook();   // 入力のフック（パッド→キーの足し合わせ）は、つながっていなくても、起動直後から入れる。以前は、接続したあと（または別の経路の呼び出し）まで、入らなかった
     netplay::update_check::Start();      // once per launch (guarded inside): looks for a newer mod and installs it for the next start
     MaybeRestartForUpdate();
+    ResumeSearchAfterRestart();
     MaybeQuietRefresh();
     netplay::ranked_match::RestoreIniWhenIdle();   // 前回の対戦で書き換えた EfzRevival.ini の Port / Address が残っていたら戻す
     {
@@ -4479,7 +4600,7 @@ bool TrialAllowed()
 bool InputBlocked()
 {
     // コンボトライアルの一覧が開いている間も、裏のゲーム（タイトルのメニューなど）の入力を止める
-    return g_inputBlocked.load() || NowMs() < g_blockHoldUntilMs.load() || trial::runtime::BlocksGameInput() || trial::commands::BlocksGameInput();
+    return g_inputBlocked.load() || NowMs() < g_blockHoldUntilMs.load() || trial::runtime::BlocksGameInput() || trial::commands::BlocksGameInput() || netplay::name_prompt::Typing();
 }
 
 bool GetDialog(DialogInfo* out)
@@ -4652,6 +4773,7 @@ std::wstring WideOf(const std::string& u8)
 int ClaimBox(const std::string& text, UINT type)
 {
     const std::wstring t = WideOf(text), cap = WideOf(netplay::i18n::Tr("Handover"));
+    const netplay::name_prompt::OpenScope open;   // この小窓の矢印・Enter を、後ろのメニューに渡さない
     return MessageBoxW(nullptr, t.c_str(), cap.c_str(), type | MB_TOPMOST | MB_SETFOREGROUND | MB_TASKMODAL);
 }
 

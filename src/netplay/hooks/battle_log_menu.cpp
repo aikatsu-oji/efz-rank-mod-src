@@ -7,6 +7,7 @@
 #include "netplay/core/constants.h"
 #include "netplay/core/i18n.h"
 #include "netplay/core/ranked_match.h"
+#include "netplay/bridge/frontend_return.h"
 #include "netplay/core/input_utils.h"
 #include "netplay/core/mod_settings.h"
 #include "netplay/core/text_utils.h"
@@ -412,6 +413,7 @@ struct D3dOverlayState
     void* endSceneTarget = nullptr;
     EndSceneFn originalEndScene = nullptr;
     void* resetTarget = nullptr;
+    bool liveResetChecked = false;
     ResetFn originalReset = nullptr;
     IDirect3DDevice9* textureDevice = nullptr;
 };
@@ -2593,11 +2595,106 @@ void BlitResultSnapshot(LPDIRECT3DDEVICE9 device, IDirect3DSurface9* target)
     }
 }
 
+// 試験用（EFZ_TEST_DEVICE_LOST）: 描画装置が失われた状態を、わざと作る。1 = 更新を止めている間、2 = メニューの画像を読む直前。4 を足すと、下の復帰をしない（直す前の動き）
+const int g_testDeviceLost = std::getenv("EFZ_TEST_DEVICE_LOST") != nullptr ? std::atoi(std::getenv("EFZ_TEST_DEVICE_LOST")) : 0;
+
+void TestLoseDevice(LPDIRECT3DDEVICE9 device, const char* where)
+{
+    // Reset をまたげない面を持ったまま Reset すると失敗し、装置は D3DERR_DEVICENOTRESET になる
+    IDirect3DSwapChain9* chain = nullptr;
+    IDirect3DSurface9* held = nullptr;
+    D3DPRESENT_PARAMETERS pp = {};
+    HRESULT hr = E_FAIL;
+    if (SUCCEEDED(device->GetSwapChain(0, &chain)) && chain != nullptr && SUCCEEDED(chain->GetPresentParameters(&pp)))
+    {
+        chain->Release(); chain = nullptr;
+        (void)device->CreateOffscreenPlainSurface(16, 16, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &held, nullptr);
+        const ResetFn direct = g_d3dOverlay.originalReset;   // こちらのフックを通さない（重ねの描画の資源を持ったままにする）
+        hr = direct != nullptr ? direct(device, &pp) : device->Reset(&pp);
+    }
+    if (chain != nullptr) { chain->Release(); }
+    if (held != nullptr) { held->Release(); }
+    mod::Log("device lost: TEST made it lost (%s) reset=0x%08X state=0x%08X", where, static_cast<unsigned>(hr), static_cast<unsigned>(device->TestCooperativeLevel()));
+}
+
+// 描画装置が使えるか。失われていたら（画面の自動オフ・ロックなど）、重ねの描画の資源を放し、ゲーム自身の画面更新を 1 回呼ぶ。
+// 装置の作り直しは、Revival の描画部品が、その画面更新の失敗のときだけ行う。対戦の更新を止めている間は呼ばれないので、ここで呼ぶ。
+// 資源を放していないと、作り直しは失敗し、そのあとメニューの画像を読むところで落ちる（2026-12-28）。
+bool RecoverGameDevice(LPDIRECT3DDEVICE9 device, uint32_t graphicsContext)
+{
+    static bool s_lost = false;
+    static ULONGLONG s_lastTryMs = 0;
+    static unsigned s_tries = 0;
+    HRESULT state = device->TestCooperativeLevel();
+    if (state == D3D_OK)
+    {
+        if (s_lost) { mod::Log("device lost: the device is usable again (tries=%u)", s_tries); }
+        s_lost = false;
+        s_tries = 0;
+        return true;
+    }
+    if ((g_testDeviceLost & 4) != 0) { return false; }
+    const bool released = netplay::debug_overlay::ReleaseDeviceObjectsBeforeReset(device);
+    if (!s_lost) { s_lost = true; s_lastTryMs = 0; mod::Log("device lost: state=0x%08X overlay released=%d", static_cast<unsigned>(state), released ? 1 : 0); }
+    if (state != D3DERR_DEVICENOTRESET || graphicsContext == 0) { return false; }   // まだ作り直せない（画面がオフのまま、など）
+    const ULONGLONG nowMs = GetTickCount64();
+    if (s_lastTryMs != 0 && nowMs - s_lastTryMs < 200) { return false; }
+    s_lastTryMs = nowMs;
+    ++s_tries;
+    auto const present = reinterpret_cast<hooks::PresentFrameToScreenFn>(hooks::RuntimeAddress(netplay::constants::kVaPresentFrameToScreen));
+    const bool wasFrozenDraw = g_inFrozenDraw;
+    g_inFrozenDraw = true;   // この 1 回は、リザルト画面の写しに使わない
+    (void)present(static_cast<int>(graphicsContext));
+    g_inFrozenDraw = wasFrozenDraw;
+    state = device->TestCooperativeLevel();
+    if (s_tries <= 5 || s_tries % 50 == 0 || state == D3D_OK) { mod::Log("device lost: asked the game to rebuild it (try %u) -> state=0x%08X", s_tries, static_cast<unsigned>(state)); }
+    if (state != D3D_OK) { return false; }
+    s_lost = false;
+    s_tries = 0;
+    return true;
+}
+
+uint32_t CurrentGraphicsContext()
+{
+    const uintptr_t screen = netplay::bridge::frontend_return::CaptureFrontendContext().screenContext;
+    uint32_t graphics = 0;
+    if (screen == 0) { return 0; }
+    __try { graphics = *reinterpret_cast<const uint32_t*>(screen + netplay::constants::kOffsetGraphicsContext); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { graphics = 0; }
+    return graphics;
+}
+
+bool WaitForGameDeviceImpl(uint32_t screenContext, DWORD waitMs)
+{
+    LPDIRECT3DDEVICE9 const device = g_lastGameDevice;
+    if (device == nullptr) { return true; }   // まだ一度も描いていない: 判断できないので、いままでどおり進む
+    if ((g_testDeviceLost & 2) != 0) { TestLoseDevice(device, "before loading the menu images"); }
+    if ((g_testDeviceLost & 4) != 0) { return true; }
+    if ((g_testDeviceLost & 8) != 0)   // 試験: はじめの 15 秒は、装置が使えないことにする
+    {
+        static const ULONGLONG s_first = GetTickCount64();
+        if (GetTickCount64() - s_first < 15000) { Sleep(waitMs); return false; }
+    }
+    const uint32_t graphics = *reinterpret_cast<const uint32_t*>(screenContext + netplay::constants::kOffsetGraphicsContext);
+    const ULONGLONG start = GetTickCount64();
+    while (!RecoverGameDevice(device, graphics))
+    {
+        if (GetTickCount64() - start >= waitMs) { return false; }
+        Sleep(50);
+    }
+    return true;
+}
+
 bool RenderFrozenFrameImpl()
 {
     LPDIRECT3DDEVICE9 const device = g_lastGameDevice;
     if (device == nullptr) { return false; }
-    if (device->TestCooperativeLevel() != D3D_OK) { return false; }
+    if ((g_testDeviceLost & 1) != 0)
+    {
+        static unsigned s_frames = 0;
+        if (++s_frames == 300) { TestLoseDevice(device, "while the game update is held"); }
+    }
+    if (device->TestCooperativeLevel() != D3D_OK && !RecoverGameDevice(device, CurrentGraphicsContext())) { return false; }
     IDirect3DSurface9* backBuffer = nullptr;
     IDirect3DSurface9* prevRt = nullptr;
     IDirect3DSurface9* ours = nullptr;
@@ -2631,9 +2728,12 @@ bool RenderFrozenFrameImpl()
     return ok;
 }
 
+void EnsureLiveResetHook(LPDIRECT3DDEVICE9 device);
+
 HRESULT WINAPI HookedBattleLogEndScene(LPDIRECT3DDEVICE9 device)
 {
     g_lastGameDevice = device;
+    EnsureLiveResetHook(device);
     if (!g_d3dOverlay.endSceneObserved)
     {
         g_d3dOverlay.endSceneObserved = true;
@@ -2683,6 +2783,28 @@ HRESULT WINAPI HookedBattleLogReset(LPDIRECT3DDEVICE9 device, D3DPRESENT_PARAMET
             params != nullptr ? static_cast<int>(params->Windowed) : -1);
     }
     return hr;
+}
+
+// Reset の入り口は、仮に作った装置の表から取っている。ゲームの装置の表と違うことがあり、そのときはフックが呼ばれない
+// （2026-12-28 のログでは、EndScene と別のモジュールを指していた）。ゲームの装置の入り口へ付け替える。
+void EnsureLiveResetHook(LPDIRECT3DDEVICE9 device)
+{
+    if (device == nullptr || g_d3dOverlay.liveResetChecked) { return; }
+    g_d3dOverlay.liveResetChecked = true;
+    void* const live = (*reinterpret_cast<void***>(device))[16];
+    if (live == nullptr || live == g_d3dOverlay.resetTarget) { return; }
+    ResetFn original = nullptr;
+    MH_STATUS status = MH_CreateHook(live, reinterpret_cast<LPVOID>(&HookedBattleLogReset), reinterpret_cast<LPVOID*>(&original));
+    if (status == MH_OK)
+    {
+        void* const old = g_d3dOverlay.resetTarget;
+        if (old != nullptr) { (void)MH_DisableHook(old); (void)MH_RemoveHook(old); }
+        g_d3dOverlay.originalReset = original;
+        g_d3dOverlay.resetTarget = live;
+        status = MH_EnableHook(live);
+        if (status != MH_OK) { (void)MH_RemoveHook(live); g_d3dOverlay.resetTarget = nullptr; g_d3dOverlay.originalReset = nullptr; }
+    }
+    mod::Log("overlay reset: the game's device has another Reset entry %p - hook moved, status=%d", live, static_cast<int>(status));
 }
 
 bool EnsureD3d9OverlayHookInstalled()
@@ -7688,4 +7810,5 @@ uint8_t GetMenuDetailForStateExport()
 namespace netplay::battle_log
 {
 bool RenderFrozenFrame() { return RenderFrozenFrameImpl(); }
+bool WaitForGameDevice(uint32_t screenContext, uint32_t waitMs) { return WaitForGameDeviceImpl(screenContext, waitMs); }
 }

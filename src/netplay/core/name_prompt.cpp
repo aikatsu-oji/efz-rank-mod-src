@@ -4,7 +4,10 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <MinHook.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
 
 namespace netplay::name_prompt
@@ -28,6 +31,67 @@ struct State
     const wchar_t* okLabel = nullptr;
     int maxChars = 20;
 };
+
+using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
+GetAsyncKeyStateFn g_origAsyncKeyState = nullptr;
+std::atomic<int> g_openCount{0};
+std::atomic<ULONGLONG> g_closedAtMs{0};
+constexpr ULONGLONG kReleaseWaitMs = 1500;   // 押しっぱなしでも、これより長くは待たない
+
+// 手前の窓が、この入力窓（または、引き継ぎの確認の小窓 = #32770）か（窓のスレッドも返す）
+bool PromptInFront(DWORD* thread)
+{
+    const HWND fg = GetForegroundWindow();
+    if (fg == nullptr) { return false; }
+    DWORD pid = 0;
+    const DWORD tid = GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) { return false; }
+    wchar_t cls[32] = {};
+    if (GetClassNameW(fg, cls, 32) <= 0 || (wcscmp(cls, kClassName) != 0 && wcscmp(cls, L"#32770") != 0)) { return false; }
+    if (thread != nullptr) { *thread = tid; }
+    return true;
+}
+
+bool RawDown(int vk) { return ((g_origAsyncKeyState != nullptr ? g_origAsyncKeyState(vk) : GetAsyncKeyState(vk)) & 0x8000) != 0; }
+
+bool TypingFor(DWORD callerThread)
+{
+    DWORD promptThread = 0;
+    if (g_openCount.load() > 0 && PromptInFront(&promptThread))
+    {
+        g_closedAtMs = GetTickCount64();   // 最後に手前だった時刻。窓が消えてから OpenScope が終わるまでの一瞬に、閉じた Enter が漏れないように
+        return callerThread == 0 || callerThread != promptThread;
+    }
+    const ULONGLONG closed = g_closedAtMs.load();
+    if (closed == 0) { return false; }
+    if (GetTickCount64() - closed < kReleaseWaitMs && (RawDown(VK_RETURN) || RawDown(VK_ESCAPE) || RawDown(VK_SPACE))) { return true; }
+    g_closedAtMs = 0;
+    return false;
+}
+
+// ほかの mod（トレーニング・画面の設定など）も、文字のキーをショートカットに使い、「ゲームのプロセスが手前か」だけを見ている。
+// 入力窓に打っている間は、キーが押されていないことにする。入力窓のスレッド（文字の入力・IME）には、そのまま返す。
+SHORT WINAPI HookedGetAsyncKeyState(int vk)
+{
+    if ((g_openCount.load() > 0 || g_closedAtMs.load() != 0) && TypingFor(GetCurrentThreadId())) { return 0; }
+    return g_origAsyncKeyState(vk);
+}
+
+void EnsureKeyHook()
+{
+    static std::once_flag s_once;
+    std::call_once(s_once, []
+    {
+        MH_STATUS st = MH_Initialize();
+        void* const target = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState"));
+        if ((st == MH_OK || st == MH_ERROR_ALREADY_INITIALIZED) && target != nullptr)
+        {
+            st = MH_CreateHook(target, reinterpret_cast<LPVOID>(&HookedGetAsyncKeyState), reinterpret_cast<LPVOID*>(&g_origAsyncKeyState));
+            if (st == MH_OK) { st = MH_EnableHook(target); }
+        }
+        mod::Log("name_prompt: other shortcuts are held while typing (hook status=%d)", static_cast<int>(st));
+    });
+}
 
 std::string ToUtf8(const std::wstring& w)
 {
@@ -176,8 +240,14 @@ std::string AutoName()
     return ToUtf8(clean);
 }
 
+bool Typing() { return TypingFor(0); }
+
+OpenScope::OpenScope() { EnsureKeyHook(); ++g_openCount; }
+OpenScope::~OpenScope() { g_closedAtMs = GetTickCount64(); --g_openCount; }
+
 bool RunPrompt(State& st, std::string* nameUtf8)
 {
+    const OpenScope open;
     WNDCLASSW wc = {};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleW(nullptr);

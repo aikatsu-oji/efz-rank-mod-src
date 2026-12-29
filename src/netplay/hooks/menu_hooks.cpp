@@ -360,6 +360,8 @@ static char HookedTitleUpdateImplBody(uint32_t screenContext)
             g_netplayMenuState.active);
     }
 
+    if (!g_netplayMenuState.active) { RetryTitleAssetsIfPending(screenContext); }
+
     if (!g_titleAssetsOverrideApplied && !g_netplayMenuState.active)
     {
         g_titleAssetsOverrideApplied = true;
