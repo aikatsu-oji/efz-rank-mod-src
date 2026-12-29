@@ -1198,6 +1198,20 @@ void TestRankedGuard()
     CHECK(StartFailDetail(true, "connect to 192.0.2.1 failed", true) == "start_session_failed_console_error");
     CHECK(StartFailDetail(true, "C:\\Users\\someone", false) == "start_session_failed_other" && StartFailDetail(true, nullptr, false) == "start_session_failed_other");
     CHECK(StartFailDetail(false, "Session already active", false) == "start_session_failed_not_ready");   // left over from an earlier start
+    // the helper could not be started: the Windows error number tells why (2 = no file, 5 = denied, 225 = blocked as a virus). The number only fits this reason
+    CHECK(StartFailDetail(true, "CreateProcess(EfzRevival.exe) failed", false, 5) == "start_session_failed_create_5");
+    CHECK(StartFailDetail(true, "[Wine] CreateProcess(EfzRevival.exe) failed", false, 225) == "start_session_failed_create_225");
+    CHECK(StartFailDetail(true, "CreateProcess(EfzRevival.exe) failed", false, 0) == "start_session_failed_create_process");
+    CHECK(StartFailDetail(true, "CreateProcess(EfzRevival.exe) failed", false, 0xFFFFFFFFu).size() <= 40);
+    CHECK(StartFailDetail(true, "Self injection failed", false, 5) == "start_session_failed_inject");
+    CHECK(StartFailDetail(true, "CreateProcess(EfzRevival.exe) failed", true, 5) == "start_session_failed_console_error");
+    CHECK(StartFailDetail(false, "CreateProcess(EfzRevival.exe) failed", false, 5) == "start_session_failed_not_ready");
+    // the guest learns of a failed start only while connecting: a known start failure keeps its reason, everything else stays handshake_failed
+    CHECK(HandshakeFailDetail(true, "CreateProcess(EfzRevival.exe) failed", false, 2) == "start_session_failed_create_2");
+    CHECK(HandshakeFailDetail(true, "Self injection failed", false, 0) == "start_session_failed_inject");
+    CHECK(HandshakeFailDetail(true, "connect to 192.0.2.1 failed", true, 2) == "handshake_failed");
+    CHECK(HandshakeFailDetail(true, "something new", false, 2) == "handshake_failed" && HandshakeFailDetail(true, nullptr, false, 2) == "handshake_failed");
+    CHECK(HandshakeFailDetail(false, "CreateProcess(EfzRevival.exe) failed", false, 2) == "handshake_failed");   // left over, or the session ended
     for (const char* t : {"Session already active", "session start already in progress", "start canceled", "Could not start the netplay worker. Please try again.",
                           "Previous external Revival launcher is still exiting; try again shortly.", "Tournament cleanup is still in progress; try again after returning to title.",
                           "Revival netplay session Protocol setup failed.", "IPC setup failed", "EfzRevival.dll unavailable", "Unsupported EfzRevival.dll profile", "EfzRevival.ini write failed",

@@ -102,8 +102,9 @@ inline bool StartFailedAfter(int phase, uint32_t phaseTick, uint32_t startTick)
 // 開始できなかった理由を、サーバーへ送る短い符号にする（start_session_failed_already_active など。40字以内、小文字・数字・_ だけ）。
 //  - failedNow: 今回の開始で Failed になったか（StartFailedAfter）。false なら、状態を変えずに断られた（トレーニング MOD からの切り替えが済んでいない、など）= not_ready
 //  - fromConsole: Revival の画面に出たエラーの文か。文の中身は送らない（アドレスなどが入ることがあるため）= console_error
+//  - systemError: 補助プロセスを起動できなかったときの、Windows のエラー番号（0 = 不明）。ほかの理由には、つけない
 //  - 知らない文は other。文そのものは、どの場合も送らない（ログには残る）
-inline std::string StartFailDetail(bool failedNow, const char* error, bool fromConsole)
+inline std::string StartFailDetail(bool failedNow, const char* error, bool fromConsole, uint32_t systemError = 0)
 {
     struct Known { const char* part; const char* code; };
     static const Known kKnown[] = {
@@ -136,6 +137,19 @@ inline std::string StartFailDetail(bool failedNow, const char* error, bool fromC
         const std::string text = error != nullptr ? error : "";
         for (const Known& k : kKnown) { if (text.find(k.part) != std::string::npos) { code = k.code; break; } }
     }
+    // 補助プロセスを起動できなかったときは、Windows のエラー番号をつける（create_5 など。create_process_5 では、番号が 5 桁のとき 40 字を超える）
+    if (code == "create_process" && systemError != 0) { code = "create_" + std::to_string(systemError); }
     return "start_session_failed_" + code;
+}
+
+// ゲストは、開始の失敗を「接続中」になってから知る。開始の失敗とはっきり分かる理由だけをそのまま送り、ほかは、これまでどおり handshake_failed。
+inline std::string HandshakeFailDetail(bool failedNow, const char* error, bool fromConsole, uint32_t systemError)
+{
+    const std::string detail = StartFailDetail(failedNow, error, fromConsole, systemError);
+    for (const char* vague : {"start_session_failed_other", "start_session_failed_not_ready", "start_session_failed_console_error"})
+    {
+        if (detail == vague) { return "handshake_failed"; }
+    }
+    return detail;
 }
 }

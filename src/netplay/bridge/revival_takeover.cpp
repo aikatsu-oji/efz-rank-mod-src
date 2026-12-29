@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -31,6 +32,16 @@
 
 extern "C" __declspec(dllexport) DWORD WINAPI nb_stub_RequestPeerQuitBroadcast(
     LPVOID);
+
+namespace
+{
+std::atomic<uint32_t> g_lastHelperSpawnError{0};
+}
+
+namespace netplay::bridge
+{
+uint32_t LastHelperSpawnError() { return g_lastHelperSpawnError.load(); }
+}
 
 namespace netplay::bridge::takeover
 {
@@ -4136,8 +4147,10 @@ bool StartSession(
 
         if (!created)
         {
+            const DWORD spawnError = GetLastError();
+            g_lastHelperSpawnError.store(spawnError);
             mod::Log("Takeover [Wine]: CreateProcess failed err=%lu",
-                     static_cast<unsigned long>(GetLastError()));
+                     static_cast<unsigned long>(spawnError));
             SetPhase(ioStatus, NetbridgePhase::Failed, I18N_KEY("[Wine] CreateProcess(EfzRevival.exe) failed"));
             return false;
         }
@@ -4164,6 +4177,12 @@ bool StartSession(
 
         if (!created)
         {
+            const DWORD spawnError = GetLastError();
+            g_lastHelperSpawnError.store(spawnError);
+            // No path here: it can hold the user's name.
+            mod::Log("Takeover: CreateProcess(EfzRevival.exe) failed err=%lu fileAttributes=0x%08lX",
+                     static_cast<unsigned long>(spawnError),
+                     static_cast<unsigned long>(GetFileAttributesW(exePathWide.c_str())));
             SetPhase(ioStatus, NetbridgePhase::Failed, I18N_KEY("CreateProcess(EfzRevival.exe) failed"));
             return false;
         }

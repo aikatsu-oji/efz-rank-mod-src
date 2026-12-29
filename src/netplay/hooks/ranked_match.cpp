@@ -290,7 +290,7 @@ std::string DescribeHostListenerTimeout(const netplay::bridge::HostListenerObser
 std::string StartFailReason(const netplay::bridge::NetbridgeStatus& st, bool failedNow)
 {
     const bool console = st.consoleErrorText[0] != 0 && std::strcmp(st.errorMsg, st.consoleErrorText) == 0;
-    return ranked::StartFailDetail(failedNow, st.errorMsg, console);
+    return ranked::StartFailDetail(failedNow, st.errorMsg, console, netplay::bridge::LastHelperSpawnError());
 }
 
 void RaiseAbort(const char* reason, const char* log)
@@ -777,7 +777,10 @@ void Tick()
         }
         else if (phase == NetbridgePhase::Failed || phase == NetbridgePhase::SessionEnded)
         {
-            RaiseAbort("self", "handshake_failed");
+            const bool failedNow = ranked::StartFailedAfter(st.phase, st.phaseTick, g.startCallTick);
+            mod::Log("ranked_match: failed while connecting: %s (set by this start=%d)", st.errorMsg, failedNow ? 1 : 0);
+            const bool console = st.consoleErrorText[0] != 0 && std::strcmp(st.errorMsg, st.consoleErrorText) == 0;
+            RaiseAbort("self", ranked::HandshakeFailDetail(failedNow, st.errorMsg, console, netplay::bridge::LastHelperSpawnError()).c_str());
         }
         else if (now - g.stateTick > static_cast<uint32_t>(kHandshakeTimeoutMs))
         {

@@ -196,6 +196,8 @@ uintptr_t GetRevivalRenderContextOffset();
 uintptr_t GetRevivalSessionPtrOffset();
 void OnTitleSelectionConfirmed(int selection);
 NetbridgeStatus GetStatus();
+// The Windows error number of the last "CreateProcess(EfzRevival.exe) failed". Only meaningful together with that error.
+uint32_t LastHelperSpawnError();
 DelayPromptMetrics GetDelayPromptMetrics();
 const char* PhaseToString(NetbridgePhase phase);
 void BuildStatusLine(const NetbridgeStatus& status, char* buffer, size_t bufferSize);
