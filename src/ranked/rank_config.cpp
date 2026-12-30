@@ -196,6 +196,8 @@ std::wstring ConfigDirOverrideFromEnv()
 
 namespace
 {
+constexpr int kModSettingsVersion = 2;
+
 std::wstring ModSettingsPath(bool dev, const std::wstring& directoryOverride)
 {
     const std::wstring dir = directoryOverride.empty() ? DefaultDirectory() : directoryOverride;
@@ -204,16 +206,27 @@ std::wstring ModSettingsPath(bool dev, const std::wstring& directoryOverride)
 }
 }
 
-bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std::wstring& directoryOverride, std::string* character)
+bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std::wstring& directoryOverride, std::string* character, ModSettingsMigration* migration)
 {
     const std::wstring path = ModSettingsPath(dev, directoryOverride);
     std::string text;
     if (path.empty() || !ReadWholeFile(path, &text)) { return false; }
     json::Value root;
     if (!json::Parse(text, &root) || !root.IsObject()) { return false; }
-    if (autoAccept != nullptr) { *autoAccept = root.BoolOr("auto_accept", true); }
-    if (uploadReplays != nullptr) { *uploadReplays = root.BoolOr("upload_replays", false); }
-    if (character != nullptr) { *character = root.StringOr("character"); }
+    bool accept = root.BoolOr("auto_accept", true);
+    const bool upload = root.BoolOr("upload_replays", false);
+    const std::string chara = root.StringOr("character");
+    ModSettingsMigration result = ModSettingsMigration::None;
+    if (root.NumberOr("settings_version", 0.0) < kModSettingsVersion)
+    {
+        result = accept ? ModSettingsMigration::Marked : ModSettingsMigration::Reset;
+        accept = true;
+        if (!SaveModSettings(accept, upload, dev, directoryOverride, chara)) { result = ModSettingsMigration::SaveFailed; }
+    }
+    if (autoAccept != nullptr) { *autoAccept = accept; }
+    if (uploadReplays != nullptr) { *uploadReplays = upload; }
+    if (character != nullptr) { *character = chara; }
+    if (migration != nullptr) { *migration = result; }
     return true;
 }
 
@@ -221,15 +234,18 @@ bool SaveModSettings(bool autoAccept, bool uploadReplays, bool dev, const std::w
 {
     const std::wstring path = ModSettingsPath(dev, directoryOverride);
     if (path.empty()) { return false; }
-    const std::string text = std::string("{\"auto_accept\":") + (autoAccept ? "true" : "false")
+    const std::string text = "{\"settings_version\":" + std::to_string(kModSettingsVersion) + ",\"auto_accept\":" + (autoAccept ? "true" : "false")
         + ",\"upload_replays\":" + (uploadReplays ? "true" : "false")
         + (character.empty() ? std::string() : std::string(",\"character\":\"") + character + "\"") + "}\n";
-    const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // 一時ファイルに書いてから、置き換える（途中で失敗しても、前の設定が消えない）
+    const std::wstring tmp = path + L".tmp";
+    const HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) { return false; }
     DWORD written = 0;
-    const bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
+    const bool wrote = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
     CloseHandle(h);
-    return ok;
+    if (!wrote || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileW(tmp.c_str()); return false; }
+    return true;
 }
 
 bool UseDevConfig()

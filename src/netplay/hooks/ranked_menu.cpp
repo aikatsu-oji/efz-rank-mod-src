@@ -339,11 +339,12 @@ uint64_t g_noticeUntilMs = 0;
 bool g_f2Down = false;
 bool g_tabDownDlg = false;
 ranked::OfferGate g_offerGate;  // 成立を知らせる細い帯 → 確認のダイアログ → 参加する／やめる（成立ごとに、帯に戻す）
+ranked::WaitGate g_waitGate;    // 承諾したあと、相手を待つ間の取り消し（自動承諾は、Esc だけ）
+ranked::EscGuard g_escGuard;    // 帯・窓が消えた直後の Esc も、ゲームに渡さない
+bool g_waitIgnoredLogged = false;
 bool g_previewOpened = false;   // 見本（PreviewOffer）の、同じ状態
 bool g_upDown = false;
 bool g_downDown = false;
-bool g_okDown = false;
-bool g_noDown = false;
 bool g_gMoveDown = false;
 int g_dialogSel = 0;
 // [Debug] 見本のリザルト画面（画面の確認用。対戦は無い）。値: 1 = 2人とも選択中、2 = 相手は「続ける」、3 = 相手は「やめる」、4 = 自分が「続ける」を選んで、待っている
@@ -737,7 +738,8 @@ void TickFromGameLoop()
     {
         if (!g_mutex.try_lock()) { return; }
         startFetch = HandlePanelKeysLocked();
-        if (netplay::ranked_match::ResultHeld() || (!g_autoAccept && g_session.View(NowMs()).phase == ranked::SessionPhase::Found)) { HandleDialogKeysLocked(); }   // 「続ける／やめる」・成立の確認: 短く押したキーを、取りこぼさない
+        if (netplay::ranked_match::ResultHeld() || (!g_autoAccept && g_session.View(NowMs()).phase == ranked::SessionPhase::Found)
+            || (!g_waitGate.Automatic() && g_session.View(NowMs()).phase == ranked::SessionPhase::Accepted)) { HandleDialogKeysLocked(); }   // 「続ける／やめる」・成立の確認: 短く押したキーを、取りこぼさない
         g_mutex.unlock();
     }
     if (startFetch) { StartFetch(); }
@@ -1046,6 +1048,12 @@ void NotifyOfferArrived()
 }
 
 // F2 = 承諾、F3 = 探すのをやめる／辞退。ゲームの窓が前面にあるときだけ。g_mutex を持って呼ぶこと。
+// ゲームのメニュー用の入力が動いている画面か。対戦画面（トレーニングなど）では来ない = ボタンは、ゲームの操作に使われている
+bool WaitButtonsUsable()
+{
+    return g_origProcessInput != nullptr && NowMs() - g_rawAtMs.load() <= 200;
+}
+
 void HandleDialogKeysLocked()
 {
     const bool fg = ForegroundIsThisProcess();
@@ -1066,8 +1074,7 @@ void HandleDialogKeysLocked()
     g_tabDownDlg = tabNow;
     if (g_previewOffer && eTab) { g_previewOpened = !g_previewOpened; }
     const bool escDlg = g_escDialog.exchange(false);   // Esc は、ダイアログの「キャンセル」と同じ
-    const bool eOk = ok && !g_okDown, eNo = (no && !g_noDown) || escDlg;
-    g_f2Down = f2; g_upDown = upAny; g_downDown = downAny; g_okDown = ok; g_noDown = no;
+    g_f2Down = f2; g_upDown = upAny; g_downDown = downAny;
     const bool previewBetween = g_previewBetween != 0 && !netplay::ranked_match::PreviewReleased() && (netplay::ranked_match::ResultHeld() || (g_previewTopRanks && !g_panelOpen));
     const bool finalCard = netplay::ranked_match::FinalOpen() && netplay::ranked_match::ResultHeld();
     if (netplay::ranked_match::BetweenGames() || previewBetween || finalCard)
@@ -1198,6 +1205,7 @@ void HandleDialogKeysLocked()
             g_autoAcceptedMatch = v.offer.matchId;   // 成立ごとに、1回だけ
             mod::Log("ranked_menu: offer ACCEPT automatically");
             g_session.Accept();
+            g_waitGate.Reset(NowMs(), true); g_waitIgnoredLogged = false;
             return;
         }
         // まず、細い帯で知らせる。Tab か決定で、確認のダイアログが開く。対戦画面（トレーニングなど）では、ゲームのメニュー用の入力が来ないので、
@@ -1213,16 +1221,31 @@ void HandleDialogKeysLocked()
         {
             mod::Log("ranked_menu: offer ACCEPT by input ok=%d sel=%d (key/game/pad ok=%d/%d/%d)", yes ? 1 : 0, g_dialogSel, key(VK_RETURN) || key('Z') ? 1 : 0, gi.ok ? 1 : 0, pad.a ? 1 : 0);
             g_session.Accept();
+            g_waitGate.Reset(NowMs(), false); g_waitIgnoredLogged = false;
         }
         else if (refuse || (yes && g_dialogSel == 1))
         {
-            mod::Log("ranked_menu: offer DECLINE by input no=%d ok=%d sel=%d (key/game/pad no=%d/%d/%d)", refuse ? 1 : 0, yes ? 1 : 0, g_dialogSel, key('X') ? 1 : 0, gi.no ? 1 : 0, pad.b ? 1 : 0);
+            mod::Log("ranked_menu: offer DECLINE by input no=%d esc=%d ok=%d sel=%d (key/game/pad no=%d/%d/%d)", refuse ? 1 : 0, escDlg ? 1 : 0, yes ? 1 : 0, g_dialogSel, key('X') ? 1 : 0, gi.no ? 1 : 0, pad.b ? 1 : 0);
             g_session.Decline();
         }
     }
     else if (phase == ranked::SessionPhase::Accepted)
     {
-        if (eNo || eOk) { g_session.Decline(); }   // 1つだけのボタン（キャンセルする）
+        bool lu = false, ld = false, lo = false;
+        netplay::key_ini::LocalMenuKeys(&lu, &ld, &lo);
+        const uint64_t tMs = NowMs();
+        const bool any = ok || no || (fg && lo);
+        const ranked::WaitGate::Act act = g_waitGate.Update(tMs, escDlg, any, WaitButtonsUsable());
+        const auto log = [&](const char* what) {
+            mod::Log("ranked_menu: waiting for the opponent - %s (auto=%d waited=%dms enter=%d z=%d x=%d esc=%d game=%d local=%d pad a/b=%d/%d menu=%d)", what, g_waitGate.Automatic() ? 1 : 0,
+                     static_cast<int>(g_waitGate.WaitedMs(tMs)), key(VK_RETURN) ? 1 : 0, key('Z') ? 1 : 0, key('X') ? 1 : 0, escDlg ? 1 : 0, gi.ok ? 1 : 0, (fg && lo) ? 1 : 0, pad.a ? 1 : 0, pad.b ? 1 : 0, WaitButtonsUsable() ? 1 : 0);
+        };
+        if (act != ranked::WaitGate::Act::None)
+        {
+            log(act == ranked::WaitGate::Act::Esc ? "DECLINE by Esc" : "DECLINE by button");
+            g_session.Decline();
+        }
+        else if ((any || escDlg) && !g_waitIgnoredLogged) { g_waitIgnoredLogged = true; log("input ignored"); }   // 1 回の待ちに 1 行だけ
     }
 }
 
@@ -2843,12 +2866,12 @@ void UpdateDialogLocked()
     case ranked::SessionPhase::Accepted:
         d.title = netplay::i18n::Tr("Waiting for your opponent...");
         d.buttons[0] = netplay::i18n::Tr("Cancel the match");
-        d.buttonCount = 1;
+        d.buttonCount = WaitButtonsUsable() ? 1 : 0;   // 対戦画面では、Esc だけ
         d.selected = 0;
-        d.hint = netplay::i18n::Tr("Enter: cancel");
+        d.hint = netplay::i18n::Tr(WaitButtonsUsable() ? "Enter / Esc: cancel the match" : "Esc: cancel the match");
         d.urgent = true;
         d.compact = true;   // 承諾したあとの待ちは、小さな箱で（画面を暗くしない）
-        if (g_autoAccept) { d.banner = true; d.compact = false; d.title = netplay::i18n::Tr("Waiting for your opponent..."); d.hint = netplay::i18n::Tr("Enter: cancel"); d.buttonCount = 0; }
+        if (g_waitGate.Automatic()) { d.banner = true; d.compact = false; d.hint = netplay::i18n::Tr("Esc: cancel the match"); d.buttonCount = 0; }   // 自動承諾: ボタンでは取り消さない
         break;
     case ranked::SessionPhase::Starting:
         d.title = "CONNECTING...";
@@ -2873,6 +2896,7 @@ void UpdateDialogLocked()
         d.title = v.offer.mode == "ranked" ? netplay::i18n::Tr("A ranked opponent was found!") : netplay::i18n::Tr("A free-match opponent was found!");
         d.detail = "VS " + WithTitle(v.offer.opponentName, v.offer.opponentTitle);
         d.detailRank = v.offer.opponentRank; NoteRankImage(d.detailRank, v.offer.opponentTier);
+        if (v.phase == ranked::SessionPhase::Accepted && g_waitGate.ShowHint(now)) { d.hint = netplay::i18n::Tr("Waiting for your opponent...   Esc: cancel the match"); }
         has = true;
     }
     // RANKED ページを開いている間も、成立・承諾待ち・接続中は、ダイアログを、ページの上に重ねる。探している間と知らせは、ページの行で見せる
@@ -2928,6 +2952,7 @@ void UpdateDialogLocked()
     g_dialog = d;
     g_hasDialog = has;
     g_dialogUp = has && d.urgent;
+    if (g_dialogUp.load()) { g_escGuard.Seen(NowMs()); }
     // 上にウィンドウ（成立の知らせの帯・確認のダイアログ）が出ている間は、裏のゲームの入力を止める。
     // 止めないのは、探している間の帯と、自動承諾の帯（答えることが無い、知らせだけ）
     g_inputBlocked = has && d.urgent && !(d.banner && g_autoAccept);
@@ -3156,8 +3181,11 @@ void FetchWorker(unsigned generation, bool quiet)
                 g_uploadReplays = cfg.uploadReplays;
                 bool aa = g_autoAccept, ur = g_uploadReplays;
                 std::string ck;
-                if (ranked::LoadModSettings(&aa, &ur, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv(), &ck))
+                ranked::ModSettingsMigration mg = ranked::ModSettingsMigration::None;
+                if (ranked::LoadModSettings(&aa, &ur, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv(), &ck, &mg))
                 {
+                    if (mg == ranked::ModSettingsMigration::Reset) { mod::Log("ranked_menu: settings from an older version - \"confirm before accepting\" turned off once"); }
+                    else if (mg == ranked::ModSettingsMigration::SaveFailed) { mod::Log("ranked_menu: settings from an older version - accepting automatically, but the file could not be saved (trying again next time)"); }
                     g_autoAccept = aa;
                     g_uploadReplays = ur;
                     const int ci = netplay::chara_art::FindByKey(ck);
@@ -4203,14 +4231,17 @@ void OpenSettings(int row)
     if (startFetch) { StartFetch(); }
 }
 
-bool CaptureEscKey(bool keyDown)
+bool CaptureEscKey(bool keyDown, bool keyUp)
 {
     if (!g_panelOpen)
     {
         // 成立の帯・確認のダイアログが出ている間も、Esc は、ゲームに渡さない（渡すと、ゲームが終了してしまう）。
         // 確認のダイアログでは、Esc は「キャンセルする」と同じ
-        if (g_dialogUp.load()) { if (keyDown) { g_escDialog = true; } return true; }
-        return false;
+        // 帯・窓が消えた直後と、取り消したあとの押しっぱなしも、渡さない
+        const ranked::EscGuard::Act act = g_escGuard.Key(NowMs(), g_dialogUp.load(),
+            keyDown ? ranked::EscGuard::Msg::Down : keyUp ? ranked::EscGuard::Msg::Up : ranked::EscGuard::Msg::Char);
+        if (act == ranked::EscGuard::Act::Cancel) { g_escDialog = true; }
+        return act != ranked::EscGuard::Act::Pass;
     }
     if (keyDown) { g_escRequested = true; }
     return true;   // 押した・離した・文字、どれも、ゲームには渡さない（ゲームが終了してしまう）

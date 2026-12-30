@@ -265,6 +265,41 @@ static void TestConfig()
         CHECK(LoadModSettings(&aa, &ur, true, dir) && !aa && ur);
         CHECK(LoadModSettings(&aa, &ur, false, dir) && aa && !ur);              // 本番用は、変わらない
         CHECK(LoadRankConfig(&c, false, dir) && c.token == "tok_abc-1.2");      // config.json は、そのまま
+        // 0.1.38 までに保存された「確認する」（印なし）は、一度だけ、自動承諾に戻す。ほかの設定は変えない
+        const auto text = [&](const wchar_t* name) {
+            std::string t; FILE* f = _wfopen((dir + L"\\" + name).c_str(), L"rb");
+            if (f != nullptr) { char b[512]; const size_t n = std::fread(b, 1, sizeof(b), f); t.assign(b, n); std::fclose(f); }
+            return t;
+        };
+        const auto marked = [&](const wchar_t* name) { return text(name).find("\"settings_version\":2") != std::string::npos; };
+        for (int d = 0; d < 2; ++d)   // 本番用と開発用
+        {
+            const bool dev = d == 1;
+            const wchar_t* const name = dev ? L"mod_settings_dev.json" : L"mod_settings.json";
+            ModSettingsMigration mg = ModSettingsMigration::None;
+            std::string ck;
+            write(name, "{\"auto_accept\":false,\"upload_replays\":true,\"character\":\"akane\"}\n");
+            CHECK(LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && aa && ur && ck == "akane" && mg == ModSettingsMigration::Reset);
+            CHECK(marked(name));
+            aa = false; ur = false; ck.clear();
+            CHECK(LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && aa && ur && ck == "akane" && mg == ModSettingsMigration::None);
+            CHECK(SaveModSettings(false, ur, dev, dir, ck) && marked(name));        // そのあと、本人が ON にした「確認する」は残る
+            CHECK(LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && !aa && ur && ck == "akane" && mg == ModSettingsMigration::None);
+            write(name, "{\"auto_accept\":true,\"upload_replays\":false,\"character\":\"none\"}\n");
+            CHECK(LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && aa && !ur && ck == "none" && mg == ModSettingsMigration::Marked && marked(name));
+            // 保存できない（読み取り専用）: この回は自動承諾。ファイルはそのままで、次の起動で、もう一度試す
+            const std::string old = "{\"auto_accept\":false,\"upload_replays\":true}\n";
+            write(name, old.c_str());
+            const std::wstring full = dir + L"\\" + name;
+            SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_READONLY);
+            CHECK(LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && aa && ur && mg == ModSettingsMigration::SaveFailed);
+            CHECK(text(name) == old && GetFileAttributesW((full + L".tmp").c_str()) == INVALID_FILE_ATTRIBUTES);
+            SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
+            CHECK(LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && aa && ur && mg == ModSettingsMigration::Reset && marked(name));
+            write(name, "{broken");
+            aa = false;
+            CHECK(!LoadModSettings(&aa, &ur, dev, dir, &ck, &mg) && !aa && text(name) == "{broken");   // 壊れたファイルは、いままでどおり、触らない
+        }
         DeleteFileW((dir + L"\\mod_settings.json").c_str());
         DeleteFileW((dir + L"\\mod_settings_dev.json").c_str());
     }
@@ -1578,8 +1613,76 @@ void TestOfferGate()
     CHECK(!g.Opened() && !g.Ready());
 }
 
+void TestWaitGate()
+{
+    using A = WaitGate::Act;
+    WaitGate g;
+    // 自動承諾: ボタンでは、いつ押しても、何度押しても、取り消さない
+    g.Reset(1000, true);
+    int cancels = 0;
+    for (uint64_t t = 1000; t < 21000; t += 10) { if (g.Update(t, false, t % 900 < 80, true) != A::None) { ++cancels; } }
+    CHECK(cancels == 0);
+    CHECK(g.Update(21010, true, false, true) == A::Esc);   // Esc だけが、取り消し
+    // 案内が出る前の Esc は、ほかの画面の「戻る」のつもりかもしれないので、使わない（自分で承諾したときは、窓に出ているので、すぐ使える）
+    g.Reset(1000, true);
+    CHECK(g.Update(1010, true, true, true) == A::None && g.Update(2490, true, false, true) == A::None);
+    CHECK(g.Update(2500, true, false, true) == A::Esc);
+    g.Reset(1000, false);
+    CHECK(g.Update(1010, true, true, true) == A::Esc);
+    // 自分で承諾: 承諾したときの押しっぱなしは、取り消しにならない
+    g.Reset(1000, false);
+    cancels = 0;
+    for (uint64_t t = 1000; t < 6000; t += 10) { if (g.Update(t, false, true, true) != A::None) { ++cancels; } }
+    CHECK(cancels == 0);
+    // 離して 0.7 秒たつまでの押し直しも、取り消しにならない。そのあとの押し直しは、取り消す
+    CHECK(g.Update(6000, false, false, true) == A::None);
+    CHECK(g.Update(6300, false, true, true) == A::None);
+    CHECK(g.Update(6400, false, false, true) == A::None);
+    CHECK(g.Update(7110, false, false, true) == A::None);
+    CHECK(g.Update(7120, false, true, true) == A::Button);
+    // 連打（0.2 秒ごと）
+    g.Reset(1000, false);
+    cancels = 0;
+    for (uint64_t t = 1000; t < 21000; t += 10) { if (g.Update(t, false, t % 200 < 80, true) != A::None) { ++cancels; } }
+    CHECK(cancels == 0);
+    CHECK(g.Update(21010, true, false, true) == A::Esc);
+    // 対戦画面（トレーニングなど）では、ゲームの操作が続いているので、自分で承諾したときも、ボタンでは取り消さない
+    g.Reset(1000, false);
+    cancels = 0;
+    for (uint64_t t = 1000; t < 11000; t += 10) { if (g.Update(t, false, t % 2000 < 80, false) != A::None) { ++cancels; } }
+    CHECK(cancels == 0);
+    CHECK(g.Update(11010, true, false, false) == A::Esc);
+    // 案内は、待ちが続いたときだけ（すぐ決まるときに、ちらつかない）
+    g.Reset(1000, true);
+    CHECK(!g.ShowHint(1000) && !g.ShowHint(2499) && g.ShowHint(2500) && g.ShowHint(15000));
+}
+
+void TestEscGuard()
+{
+    using A = EscGuard::Act;
+    using M = EscGuard::Msg;
+    EscGuard g;
+    CHECK(g.Key(1000, false, M::Down) == A::Pass);    // ふだんの Esc は、そのまま
+    CHECK(g.Key(1100, false, M::Up) == A::Pass);
+    CHECK(g.Key(2000, true, M::Down) == A::Cancel);
+    // 取り消して窓が消えたあとも、押しっぱなしの繰り返しは、ゲームに渡さない（渡すと、終了する）
+    for (uint64_t t = 2500; t < 9000; t += 30) { CHECK(g.Key(t, false, M::Down) == A::Swallow); CHECK(g.Key(t + 1, false, M::Char) == A::Swallow); }
+    CHECK(g.Key(9000, false, M::Up) == A::Swallow);
+    CHECK(g.Key(9100, false, M::Down) == A::Swallow);   // 離した直後の押し直しも、渡さない
+    CHECK(g.Key(9150, false, M::Up) == A::Swallow);
+    CHECK(g.Key(12000, false, M::Down) == A::Pass);
+    // 待ちが終わって窓が消えた直後に押した Esc も、渡さない
+    EscGuard h;
+    h.Seen(20000);
+    CHECK(h.Key(20900, false, M::Down) == A::Swallow);
+    CHECK(h.Key(20950, false, M::Up) == A::Swallow);
+    CHECK(h.Key(25000, false, M::Down) == A::Pass);
+}
+
 int main()
 {
+    TestWaitGate();
+    TestEscGuard();
     TestOfferGate();
     TestIniRestore();
     TestJson();

@@ -192,7 +192,7 @@ bool GetDialog(DialogInfo* out);  // false when nothing to show (or the state is
 
 // Esc while the settings panel is open: the panel closes and the game never sees the key (so it does not quit).
 // Called from the window procedure for the Esc key messages. Returns true when the message must be swallowed.
-bool CaptureEscKey(bool keyDown);
+bool CaptureEscKey(bool keyDown, bool keyUp);
 
 // Called every frame from the session bridge tick (menu open or not): keeps the connection, the match and the game in step.
 void BackgroundTick();

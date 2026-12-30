@@ -36,7 +36,12 @@ bool UseDevConfig();
 
 // mod 版だけの設定（自動承諾・リプレイ送信）。Concerto 版の config.json には書き込まない（トークンなどを壊さないため）。
 // ファイルが無ければ false（そのとき、呼び出し側は config の auto_accept / upload_replays を初期値にする）。
-bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std::wstring& directoryOverride = std::wstring(), std::string* character = nullptr);
+//
+// 0.1.38 までは、ランチャーから引き継いだ「確認する」（auto_accept=false）を、本人が選んでいなくても、ほかの設定と一緒に保存していた。
+// そのため、版の印（settings_version）が無いファイルは、一度だけ、自動承諾に戻して、印を付けて保存し直す。ほかの設定は変えない。
+// 印があるファイルは、本人の選択として、そのまま読む。保存できなければ、この回は自動承諾で動き、次に読むときに、もう一度試す。
+enum class ModSettingsMigration { None, Marked, Reset, SaveFailed };   // Marked: 印を付けただけ / Reset: 自動承諾に戻した
+bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std::wstring& directoryOverride = std::wstring(), std::string* character = nullptr, ModSettingsMigration* migration = nullptr);
 bool SaveModSettings(bool autoAccept, bool uploadReplays, bool dev, const std::wstring& directoryOverride = std::wstring(), const std::string& character = std::string());   // character: 「キャラクター」タブで選んだキャラの key（空 = 選んでいない）
 
 // Test hook: environment variable EFZ_RANK_CONFIG_DIR points the client at another folder (a second game instance with its own account).

@@ -814,7 +814,7 @@ LRESULT CALLBACK DebugWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     if (wParam == VK_ESCAPE
         && (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP || msg == WM_CHAR))
     {
-        if (netplay::ranked_menu::CaptureEscKey(msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) { return 0; }
+        if (netplay::ranked_menu::CaptureEscKey(msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, msg == WM_KEYUP || msg == WM_SYSKEYUP)) { return 0; }
     }
     DeviceRenderScope input;
     if (input.Admitted() && HasImGuiContext())

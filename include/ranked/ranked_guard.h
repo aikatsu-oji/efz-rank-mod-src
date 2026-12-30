@@ -4,6 +4,7 @@
 //     （受け付けると、ゲーム自身のセッションと、ランクのセッションが、ぶつかる: "Session already active"）
 //  2. ランクの host は、自分のポート（10800）の待ち受けだけを、自分のものとして認める。
 //  3. セッションの開始が、いまの開始のあとで失敗したときは、待たずに中断する。
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <cctype>
@@ -190,5 +191,77 @@ public:
 private:
     uint64_t m_shownMs = 0, m_quietMs = 0;
     bool m_opened = false, m_ready = false, m_ok = true, m_no = true;
+};
+
+// 承諾したあと、相手の返事を待つ間の、取り消し。
+// 自動承諾では、本人は何も答えていないので、ゲームの操作や連打を、取り消しと取り違えない: 取り消すのは Esc だけ。
+// 自分で承諾したときは、ボタンでも取り消せる。ただし、承諾したときの押しっぱなし・連打を使わないよう、
+// 0.7 秒離れてからの、押し直しだけ。対戦画面（トレーニングなど）では操作が続いているので、このときも Esc だけ（buttonsUsable=false）。
+class WaitGate
+{
+public:
+    enum class Act { None, Esc, Button };
+    static constexpr uint64_t kQuietMs = 700;
+    static constexpr uint64_t kHintMs = 1500;   // 取り消し方の案内は、待ちが続いたときだけ（すぐ決まるときに、ちらつかせない）
+    void Reset(uint64_t nowMs, bool automatic)
+    {
+        m_startMs = nowMs; m_quietMs = nowMs; m_auto = automatic; m_ready = false; m_down = true;   // 押しっぱなしは、離すまで数えない
+    }
+    bool Automatic() const { return m_auto; }
+    uint64_t WaitedMs(uint64_t nowMs) const { return nowMs - m_startMs; }
+    bool ShowHint(uint64_t nowMs) const { return WaitedMs(nowMs) >= kHintMs; }
+    Act Update(uint64_t nowMs, bool escEdge, bool buttonDown, bool buttonsUsable)
+    {
+        const bool edge = buttonDown && !m_down;
+        m_down = buttonDown;
+        if (escEdge && (!m_auto || ShowHint(nowMs))) { return Act::Esc; }   // 自動承諾では、案内を出してから（ほかの画面の「戻る」のつもりの Esc で、取り消さない）
+        if (m_auto) { return Act::None; }
+        if (!buttonsUsable) { m_ready = false; m_quietMs = nowMs; return Act::None; }
+        if (!m_ready)
+        {
+            if (buttonDown) { m_quietMs = nowMs; }
+            else if (nowMs - m_quietMs >= kQuietMs) { m_ready = true; }
+            return Act::None;
+        }
+        return edge ? Act::Button : Act::None;
+    }
+private:
+    uint64_t m_startMs = 0, m_quietMs = 0;
+    bool m_auto = true, m_ready = false, m_down = true;
+};
+
+// Esc をゲームに渡すと、ゲームが終了する。成立の帯・窓が出ている間に加えて、
+// 消えた直後（待ちが終わった瞬間に押した）と、取り消したあとの押しっぱなしの繰り返しも、渡さない。
+class EscGuard
+{
+public:
+    enum class Act { Pass, Swallow, Cancel };
+    enum class Msg { Down, Up, Char };   // Char は、押している間、押下のたびに届く。離したことにはしない
+    static constexpr uint64_t kAfterMs = 1500;
+    void Seen(uint64_t nowMs) { m_seenMs = nowMs; }   // 帯・窓が出ている間、呼び続ける
+    Act Key(uint64_t nowMs, bool dialogUp, Msg msg)
+    {
+        if (dialogUp) { m_seenMs = nowMs; }
+        const uint64_t seen = m_seenMs.load();
+        const bool recent = seen != 0 && nowMs - seen < kAfterMs;
+        const bool repeat = m_held && nowMs - m_keyMs < kAfterMs;   // 前の押下が続いている（離した知らせを取りこぼしても、いつまでも止めない）
+        if (msg != Msg::Down)
+        {
+            const bool mine = m_held || dialogUp || recent;
+            if (msg == Msg::Up)
+            {
+                if (m_held) { m_seenMs = nowMs; }   // 離した直後の、押し直しも、渡さない
+                m_held = false;
+            }
+            return mine ? Act::Swallow : Act::Pass;
+        }
+        if (!dialogUp && !recent && !repeat) { m_held = false; return Act::Pass; }
+        m_held = true; m_keyMs = nowMs;
+        return dialogUp ? Act::Cancel : Act::Swallow;
+    }
+private:
+    std::atomic<uint64_t> m_seenMs{0};
+    uint64_t m_keyMs = 0;
+    bool m_held = false;
 };
 }
