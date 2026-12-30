@@ -328,6 +328,7 @@ std::atomic<bool> g_escRequested{false};   // 設定パネルで Esc が押さ�
 bool g_pF4 = false, g_pUp = false, g_pDown = false, g_pLeft = false, g_pRight = false, g_pOk = false, g_pNo = false, g_pMove = false;
 std::string g_localNotice;                  // 探せなかった理由などを、画面の上に、少しの間だけ出す
 uint64_t g_localNoticeUntilMs = 0;
+ranked::PauseNotice g_pauseNotice;          // サーバーが探索を休ませた知らせ（queue.paused）
 ranked::UdpAddr g_endpoint;
 uint64_t g_lastKeepaliveMs = 0;
 std::atomic<bool> g_hasDialog{false};
@@ -368,6 +369,29 @@ void EnsureBridgeLocked();
 
 // アドレスの取得が終わったら（または、取れないと分かったら）、保留していた「探す」を出す。g_mutex を持って呼ぶこと。
 std::atomic<bool> g_restartHold{false};     // 新しい版の取り込みが済んでいて、いま再起動できる: 古い版のまま探し始めない（MaybeRestartForUpdate が決める）
+
+std::vector<std::string> PauseTextLocked(ranked::PauseText kind)
+{
+    return ranked::PauseLines(g_session.Pause(), NowMs(), kind, [](const char* t) { return std::string(netplay::i18n::Tr(t)); });
+}
+
+// 探索のスイッチを、両方 OFF にして、保留している探し直しも、やめる
+void TurnSearchOffLocked()
+{
+    g_wantRanked = false;
+    g_wantFree = false;
+    g_pendingMode.clear();
+}
+
+// サーバーが探索を休ませている間に、探そうとした: OFF に戻して、残り時間を知らせる。休止中でなければ false
+bool RefuseWhilePausedLocked(const char* from)
+{
+    if (!g_session.Pause().Active(NowMs())) { return false; }
+    TurnSearchOffLocked();
+    if (!g_panelOpen) { g_pauseNotice.Show(ranked::PauseText::Still); }   // 対戦設定の画面では、画面の中の行で知らせる
+    mod::Log("ranked_menu: search is paused by the server (%d min left) - not searching (%s)", g_session.Pause().MinutesLeft(NowMs()), from);
+    return true;
+}
 
 void TrySearchLocked()
 {
@@ -2672,6 +2696,7 @@ void UpdateDialogLocked()
         {
             p.status = wantNow.empty() ? std::string() : ("SEARCHING (" + SearchLabel(actual) + ")");   // 探していないときは、何も出さない
         }
+        if (g_session.Pause().Active(now)) { p.note = PauseTextLocked(ranked::PauseText::Still); p.status.clear(); }   // 休止中: 残り時間と問い合わせ先
         p.rowLabel[0] = netplay::i18n::Tr("Ranked Match");
         p.rowLabel[1] = netplay::i18n::Tr("Free Match");
         p.rowLabel[2] = netplay::i18n::Tr("Confirm Before Accepting");   // 保存値は auto_accept のまま。表示だけ反転（ON=承諾する前に確認を出す。OFF=確認せず、すぐ承諾）
@@ -2697,6 +2722,7 @@ void UpdateDialogLocked()
                 "Choose whether a confirmation screen is shown when an opponent is found.",
                 "Send the replays of your matches to the server."};
             p.help = (rowFocus && g_panelSel >= 0 && g_panelSel < 4) ? netplay::i18n::Tr(kHelp[g_panelSel]) : std::string();
+            if (!p.note.empty() && (g_panelSel == 0 || g_panelSel == 1)) { p.help.clear(); }   // 休止中は、すぐ上に、休止の知らせがある
             if (LauncherOwned() && rowFocus && (g_panelSel == 0 || g_panelSel == 1)) { p.help = netplay::i18n::Tr("Please use the launcher"); }   // ランチャーから起動: 探すのは、ランチャーで（説明の行を、この案内に置き換える）
         }
         {
@@ -2878,7 +2904,13 @@ void UpdateDialogLocked()
         d.detail = "PLEASE WAIT";
         break;
     default:
-        if (!v.notice.empty() && now < g_noticeUntilMs) { d.title = netplay::i18n::Tr(v.notice.c_str()); }
+        if (g_pauseNotice.On())
+        {
+            d.note = PauseTextLocked(g_pauseNotice.Kind());
+            const bool fg = ForegroundIsThisProcess();
+            g_pauseNotice.Tick(now, fg && !g_pageOpen, fg && netplay::key_ini::AnyInputSource() != 0);
+        }
+        else if (!v.notice.empty() && now < g_noticeUntilMs) { d.title = netplay::i18n::Tr(v.notice.c_str()); }
         else if (!g_localNotice.empty() && now < g_localNoticeUntilMs) { d.title = g_localNotice; }
         else { has = false; }
         break;
@@ -3021,6 +3053,15 @@ void PumpSessionLocked()
     while (g_client->Poll(&msg))
     {
         g_session.OnMessage(msg, NowMs());
+    }
+    if (g_session.TakePaused())
+    {
+        // 探索を OFF にする。明けても、自動では探さない。対戦中・結果の画面は、そのまま
+        TurnSearchOffLocked();
+        g_localNotice.clear();
+        g_localNoticeUntilMs = 0;
+        g_pauseNotice.Show(ranked::PauseText::Stopped);
+        mod::Log("ranked_menu: the server paused the search (reason=%s, %d min) - switch off", g_session.Pause().reason.c_str(), g_session.Pause().MinutesLeft(NowMs()));
     }
     TrySearchLocked();
     DriveMatchLocked();
@@ -3318,6 +3359,7 @@ void StartSearchLocked(const char* mode);
 // 画面を出るときに、スイッチの設定を反映する（ON なら探し始める、OFF なら探すのをやめる）。
 void ApplyWantedModeLocked()
 {
+    if (!WantMode().empty()) { (void)RefuseWhilePausedLocked("apply"); }
     const ranked::SessionView v = g_session.View(NowMs());
     switch (v.phase)
     {
@@ -3417,6 +3459,7 @@ bool OpenPanelLocked(bool fromMenu)
     if (ph == ranked::SessionPhase::Queued) { SetWantFromMode(v.searchMode); }   // 探していないときは、スイッチの値を、そのまま（辞退のあとも、ON のまま）
     if (ph == ranked::SessionPhase::Queued) { g_session.Cancel(); }   // 設定を開いたら、探すのを、いったんやめる（閉じるときに、設定どおり、探し直す）
     g_localNotice.clear();
+    g_pauseNotice.Hide();   // 休止中なら、画面の中の行で見せる
     if (fromMenu) { g_pOk = true; g_pNo = true; g_pF4 = true; }       // 選んだときに押していたキーを、読み飛ばす
     return true;
 }
@@ -4224,7 +4267,7 @@ void OpenSettings(int row)
             const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
             const bool busy = ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted
                 || ph == ranked::SessionPhase::Starting || ph == ranked::SessionPhase::Playing;
-            if (!busy) { (row == 0 ? g_wantRanked : g_wantFree) = true; }   // 押した行（ランク / フリー）を、あらかじめ ON にして開く
+            if (!busy && !RefuseWhilePausedLocked("menu row")) { (row == 0 ? g_wantRanked : g_wantFree) = true; }   // 押した行（ランク / フリー）を、あらかじめ ON にして開く
             CheckRegistrationOnOpenLocked();
         }
     }
@@ -4458,7 +4501,7 @@ void BackgroundTick()
         g_applyAfterFetch = false;   // 主メニューのスイッチ: 設定を読み終えたので、探し始める（または、やめる）
         ApplyWantedModeLocked();
     }
-    if (g_client == nullptr && g_bridge == nullptr && !netplay::ranked_match::Active() && !g_panelOpen && !g_previewOffer && g_previewBetween == 0 && !netplay::hooks::IsInLobby() && NowMs() >= g_localNoticeUntilMs)
+    if (g_client == nullptr && g_bridge == nullptr && !netplay::ranked_match::Active() && !g_panelOpen && !g_previewOffer && g_previewBetween == 0 && !netplay::hooks::IsInLobby() && NowMs() >= g_localNoticeUntilMs && !g_pauseNotice.On())
     {
         g_hasDialog = false;
         g_dialogUp = false;
@@ -4674,7 +4717,7 @@ void RefreshTokenFromConfig()
 {
     ranked::RankConfig cfg;
     if (!ranked::LoadRankConfig(&cfg, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv()) || cfg.token.empty()) { return; }
-    if (cfg.token != g_token) { mod::Log("ranked_menu: the token in config.json changed - using the new one"); g_token = cfg.token; }
+    if (cfg.token != g_token) { mod::Log("ranked_menu: the token in config.json changed - using the new one"); g_token = cfg.token; g_session.ClearPause(); }
 }
 
 // チャットのために、サーバーへつなぐ（探索はしない）。つながっている・つなぎ中なら、何もしない。失敗は、数秒おきにやり直す
@@ -4918,6 +4961,7 @@ void StartSearchLocked(const char* mode)
         g_localNoticeUntilMs = NowMs() + 5000;
         return;
     }
+    if (RefuseWhilePausedLocked("start")) { return; }
     if (!g_configChecked || !g_queueAllowed)
     {
         g_sessionMessage = g_snap.registered ? "NOT AVAILABLE YET" : RegisterHint();
@@ -4991,6 +5035,7 @@ void ToggleModeLocked(const char* mode)
         return;   // 成立・承諾待ち・接続中・対戦中は、切り替えない（答えは、ダイアログで）
     }
     bool& flag = (std::string(mode) == "ranked") ? g_wantRanked : g_wantFree;
+    if (!flag && RefuseWhilePausedLocked("switch")) { return; }
     flag = !flag;
     mod::Log("ranked_menu: toggle %s -> want='%s' phase=%d", mode, WantMode().c_str(), static_cast<int>(ph));
 }

@@ -41,11 +41,69 @@ const char* CancelReasonText(const std::string& reason)
 }
 }
 
+int SearchPause::MinutesLeft(uint64_t nowMs) const
+{
+    return Active(nowMs) ? static_cast<int>((untilMs - nowMs + 59999) / 60000) : 0;
+}
+
+SearchPause ParseSearchPause(const json::Value& v, uint64_t nowMs)
+{
+    constexpr double kMaxMs = 24.0 * 3600.0 * 1000.0;   // けた外れの値が来ても、ずっと探せなくならないように
+    SearchPause p;
+    p.reason = v.StringOr("reason");
+    const double ms = v.NumberOr("retryAfterMs", 0.0);
+    p.untilMs = nowMs + (ms > 0.0 ? static_cast<uint64_t>(ms < kMaxMs ? ms : kMaxMs) : 0);
+    // サーバーから来た文字を、そのまま画面に出すので、1 行の短い文字（80 字まで）だけにする
+    const std::string raw = v.StringOr("contact");
+    int chars = 0;
+    for (const char c : raw)
+    {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if ((c == '\n' || c == '\r') && !p.contact.empty()) { break; }
+        if (u < 0x20 || u == 0x7F || (c == ' ' && p.contact.empty())) { continue; }
+        if ((u & 0xC0) != 0x80 && ++chars > 80) { break; }   // 文字の先頭だけを数える（途中で切らない）
+        p.contact += c;
+    }
+    while (!p.contact.empty() && p.contact.back() == ' ') { p.contact.pop_back(); }
+    return p;
+}
+
+std::vector<std::string> PauseLines(const SearchPause& p, uint64_t nowMs, PauseText kind, const std::function<std::string(const char*)>& tr)
+{
+    std::vector<std::string> lines;
+    lines.push_back(tr(kind == PauseText::Still ? "The search is on hold for now."
+        : p.reason == "repeated_failures" ? "Matches kept failing to start, so the search has been stopped."
+        : "The server has stopped your search."));
+    const auto fill = [](std::string text, const std::string& value) {   // 訳文の %s を、値に替える
+        const size_t at = text.find("%s");
+        return at == std::string::npos ? text : text.replace(at, 2, value);
+    };
+    const int minutes = p.MinutesLeft(nowMs);
+    lines.push_back(minutes > 0 ? fill(tr("You can search again in about %s min."), std::to_string(minutes)) : tr("You can search again now."));
+    if (!p.contact.empty()) { lines.push_back(fill(tr("If this keeps happening, please contact: %s"), p.contact)); }
+    return lines;
+}
+
+void PauseNotice::Tick(uint64_t nowMs, bool visible, bool input)
+{
+    if (!m_on) { return; }
+    const uint64_t step = m_lastMs == 0 ? 0 : nowMs - m_lastMs;
+    m_lastMs = nowMs;
+    if (!visible) { return; }
+    m_visibleMs += step < 500 ? step : 500;   // 画面が止まっていた時間は、数えない
+    if (input && m_inputMs == 0) { m_inputMs = nowMs; }
+    if (m_inputMs != 0 && nowMs - m_inputMs >= kAfterInputMs && m_visibleMs >= kMinVisibleMs) { m_on = false; }
+}
+
 void Session::Reset()
 {
     const bool keepAbort = m_abortOnStart;
+    const SearchPause pause = m_pause;   // 探索の休止は、つなぎ直しても続く
+    const bool pausedNew = m_pausedNew;
     *this = Session();
     m_abortOnStart = keepAbort;
+    m_pause = pause;
+    m_pausedNew = pausedNew;
 }
 
 // 対戦の結果の知らせに入っている、自分の段位（profile.rank）
@@ -102,6 +160,7 @@ bool Session::Search(const std::string& mode, uint64_t nowMs)
     {
         return false;
     }
+    if (m_pause.Active(nowMs)) { return false; }   // サーバーが、探索を休ませている
     m_mode = mode;
     m_phase = SessionPhase::Queued;
     m_queuedAtMs = nowMs;
@@ -389,6 +448,16 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
             for (const json::Value& it : items->array) { list.push_back(parseOne(it)); }
             ChatLog::Get().ReplaceHistory(list);
         }
+    }
+    else if (type == "queue.paused")
+    {
+        // 本人側の失敗が続いたので、サーバーが、探索を休ませた。列から抜けて、探すのをやめる（対戦中・成立中の試合は、そのまま）
+        m_pause = ParseSearchPause(v, nowMs);
+        m_pausedNew = true;
+        m_missedOffers = 0;   // 「承諾なし 3 回」の知らせと、二重に出さない
+        m_outbox.push_back("{\"type\":\"queue.leave\"}");
+        if (m_phase == SessionPhase::Queued) { m_phase = SessionPhase::Connected; }
+        if (m_phase == SessionPhase::Connected) { m_notice.clear(); }
     }
     else if (type == "maintenance")
     {

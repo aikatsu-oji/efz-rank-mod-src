@@ -1679,8 +1679,114 @@ void TestEscGuard()
     CHECK(h.Key(25000, false, M::Down) == A::Pass);
 }
 
+void TestSearchPause()
+{
+    const auto tr = [](const char* t) { return std::string(t); };
+    const auto parse = [](const std::string& t, uint64_t now) { json::Value v; CHECK(json::Parse(t, &v)); return ParseSearchPause(v, now); };
+    const std::string msg = "{\"type\":\"queue.paused\",\"reason\":\"repeated_failures\",\"count\":3,\"retryAfterMs\":600000,\"contact\":\"X: @someone\"}";
+    {
+        const SearchPause p = parse(msg, 1000);
+        CHECK(p.Active(1000) && p.Active(600999) && !p.Active(601000));
+        CHECK(p.MinutesLeft(1000) == 10 && p.MinutesLeft(1001) == 10 && p.MinutesLeft(61000) == 9 && p.MinutesLeft(600999) == 1 && p.MinutesLeft(601000) == 0);
+        const std::vector<std::string> a = PauseLines(p, 61000, PauseText::Stopped, tr);
+        CHECK(a.size() == 3);
+        if (a.size() == 3)
+        {
+            CHECK(a[0] == "Matches kept failing to start, so the search has been stopped.");
+            CHECK(a[1] == "You can search again in about 9 min.");
+            CHECK(a[2] == "If this keeps happening, please contact: X: @someone");
+        }
+        const std::vector<std::string> b = PauseLines(p, 1000, PauseText::Still, tr);
+        CHECK(b.size() == 3 && b[0] == "The search is on hold for now.");
+        const std::vector<std::string> c = PauseLines(p, 700000, PauseText::Stopped, tr);   // 席を外している間に、明けた
+        CHECK(c.size() == 3 && c[1] == "You can search again now.");
+    }
+    // 知らない理由でも、止まったことは伝える。問い合わせ先が空なら、その行は出さない
+    {
+        const SearchPause p = parse("{\"reason\":\"new_reason\",\"retryAfterMs\":60000,\"contact\":\"\"}", 0);
+        const std::vector<std::string> a = PauseLines(p, 0, PauseText::Stopped, tr);
+        CHECK(a.size() == 2 && a[0] == "The server has stopped your search." && p.MinutesLeft(0) == 1);
+    }
+    // 値がおかしいとき: 休止は 24 時間まで。0 以下・数でない・項目なしは、すぐ探せる
+    CHECK(parse("{\"retryAfterMs\":1e15}", 5).untilMs == 5 + 24ull * 3600 * 1000);
+    CHECK(!parse("{\"retryAfterMs\":-1}", 5).Active(5) && !parse("{\"retryAfterMs\":\"x\"}", 5).Active(5) && !parse("{}", 5).Active(5));
+    // 問い合わせ先は、1 行の短い文字だけ（制御文字を除く。日本語の途中で切らない）
+    CHECK(parse("{\"contact\":\"  ab\\u0007c \\nsecond\"}", 0).contact == "abc");
+    CHECK(parse("{\"contact\":5}", 0).contact.empty());
+    {
+        std::string longJa; for (int i = 0; i < 100; ++i) { longJa += "\xE3\x81\x82"; }
+        CHECK(parse("{\"contact\":\"" + longJa + "\"}", 0).contact == longJa.substr(0, 240));
+    }
+
+    const auto online = [](Session* s) { s->SetAbortOnStart(false); s->OnConnecting(); s->OnConnected(); };
+    // 待機中に受け取る: 列から抜け、探していない状態に戻る。明けるまで、どの経路からも、探さない。明けても、自動では探さない
+    {
+        Session s; online(&s);
+        CHECK(s.Search("both", 1000)); (void)s.TakeOutbox();
+        s.OnMessage(msg, 2000);
+        CHECK(s.TakePaused() && !s.TakePaused());
+        CHECK(s.View(2000).phase == SessionPhase::Connected && s.View(2000).notice.empty());
+        std::vector<std::string> o = s.TakeOutbox();
+        CHECK(o.size() == 1 && o[0] == "{\"type\":\"queue.leave\"}");
+        CHECK(!s.Search("ranked", 3000) && s.TakeOutbox().empty());
+        s.OnMessage("{\"type\":\"queue.resumed\"}", 4000);
+        CHECK(!s.TakePaused() && s.View(4000).phase == SessionPhase::Connected && s.TakeOutbox().empty() && !s.Search("free", 4000));
+        s.Reset(); online(&s);                                   // つなぎ直しても、休止は続く
+        CHECK(!s.Search("ranked", 5000));
+        CHECK(s.Search("ranked", 602000));
+    }
+    { Session s; online(&s); s.OnMessage(msg, 0); s.ClearPause(); CHECK(!s.TakePaused() && s.Search("ranked", 1)); }   // 別のアカウントにした
+    // 承諾なし 3 回と同時: 知らせは、休止のほうだけ
+    {
+        Session s; online(&s);
+        for (int i = 0; i < 3; ++i)
+        {
+            const std::string id = "m" + std::to_string(i);
+            CHECK(s.Search("ranked", 1000));
+            s.OnMessage("{\"type\":\"match.found\",\"matchId\":\"" + id + "\",\"role\":\"host\",\"mode\":\"ranked\"}", 1000);
+            s.OnMessage("{\"type\":\"match.cancelled\",\"matchId\":\"" + id + "\",\"reason\":\"declined\"}", 21000);
+        }
+        CHECK(s.View(21000).missedOffers == 3);
+        s.OnMessage(msg, 21000);
+        CHECK(s.TakePaused() && s.View(21000).missedOffers == 0 && s.View(21000).notice.empty());
+    }
+    // 対戦中に届いても、対戦は続ける
+    {
+        Session s; online(&s);
+        CHECK(s.Search("ranked", 0));
+        s.OnMessage("{\"type\":\"match.found\",\"matchId\":\"m\",\"role\":\"host\",\"mode\":\"ranked\"}", 0);
+        CHECK(s.Accept());
+        s.OnMessage("{\"type\":\"match.start\",\"matchId\":\"m\",\"role\":\"host\",\"mode\":\"ranked\",\"relayKey\":\"k\"}", 1);
+        MatchStart ms; CHECK(s.TakeStart(&ms) && s.MatchConnected());
+        s.OnMessage(msg, 2);
+        CHECK(s.TakePaused() && s.View(2).phase == SessionPhase::Playing && !s.TakeMatchEnded());
+    }
+
+    // 知らせ: 席を外していれば、残る。戻って操作したら、少し読めるだけ待って、消す
+    PauseNotice n;
+    CHECK(!n.On());
+    n.Show(PauseText::Stopped);
+    uint64_t t = 1000;
+    for (; t < 600000; t += 100) { n.Tick(t, true, false); }
+    CHECK(n.On());
+    n.Tick(t, true, true);
+    for (uint64_t e = t + 5900; t < e; t += 100) { n.Tick(t, true, false); }
+    CHECK(n.On());
+    for (uint64_t e = t + 300; t < e; t += 100) { n.Tick(t, true, false); }
+    CHECK(!n.On());
+    // 操作し続けていても、12 秒は出す。ほかの窓を見ている間・対戦中は、出した時間に数えない
+    n.Show(PauseText::Still);
+    for (uint64_t e = t + 60000; t < e; t += 100) { n.Tick(t, false, true); }
+    CHECK(n.On());
+    for (uint64_t e = t + 11500; t < e; t += 100) { n.Tick(t, true, true); }
+    CHECK(n.On());
+    for (uint64_t e = t + 1000; t < e; t += 100) { n.Tick(t, true, true); }
+    CHECK(!n.On());
+}
+
 int main()
 {
+    TestSearchPause();
     TestWaitGate();
     TestEscGuard();
     TestOfferGate();

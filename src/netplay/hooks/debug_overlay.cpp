@@ -2724,6 +2724,24 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         }
     }
 
+    // 探索が休止中: 項目の下の空いているところに、残り時間と問い合わせ先
+    {
+        float ny = y + 2.0f;
+        const auto noteLine = [&](const std::string& text, ImU32 color) {
+            const float ns = fit(base * 0.74f, text, W * 0.55f - mx);
+            dl->AddText(font, ns, ImVec2(mx + 1.5f, ny + 1.5f), IM_COL32(0, 8, 30, 235), text.c_str());
+            dl->AddText(font, ns, ImVec2(mx, ny), color, text.c_str());
+            ny += ns + 2.0f;
+        };
+        for (size_t i = 0; i < info.note.size(); ++i)
+        {
+            const size_t colon = i == 2 ? info.note[i].find(": ") : std::string::npos;
+            if (colon == std::string::npos) { noteLine(info.note[i], i < 2 ? IM_COL32(255, 220, 120, 255) : white); continue; }
+            noteLine(info.note[i].substr(0, colon + 1), white);   // 問い合わせ先は、次の行に分ける（1 行だと、小さくて読めない）
+            noteLine(info.note[i].substr(colon + 2), white);
+        }
+    }
+
     // 右: 自分のプロフィール
     {
         const float px = W * 0.66f, pw = W * 0.29f;
@@ -3929,6 +3947,33 @@ void DrawRankedDialog()
     auto textW = [&](float size, const std::string& t) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, t.c_str()).x; };
 
     if (info.rematch) { DrawBetweenGames(info, dl, font, W, H); return; }
+
+    if (!info.note.empty())
+    {
+        // 探索が止められた知らせ: 下の真ん中に、数行の箱。1 行目は大きめ（操作は止めない。画面も暗くしない）
+        const float maxW = W * 0.80f, padX = 18.0f, padY = 9.0f, gap = 5.0f;
+        std::vector<float> size(info.note.size());
+        float boxW = 0.0f, boxH = padY * 2.0f - gap;
+        for (size_t i = 0; i < info.note.size(); ++i)
+        {
+            size[i] = base * (i == 0 ? 0.80f : 0.68f);
+            const float w = textW(size[i], info.note[i]);
+            if (w > maxW && w > 0.0f) { size[i] *= maxW / w; }
+            boxW = (std::max)(boxW, textW(size[i], info.note[i]));
+            boxH += size[i] + gap;
+        }
+        const float cx = W * 0.5f;
+        const ImVec2 p0(cx - boxW * 0.5f - padX, H * 0.91f - boxH), p1(cx + boxW * 0.5f + padX, H * 0.91f);
+        dl->AddRectFilled(p0, p1, IM_COL32(16, 18, 30, 238), 4.0f);
+        dl->AddRect(p0, p1, IM_COL32(255, 186, 72, 255), 4.0f, 0, 2.0f);
+        float y = p0.y + padY;
+        for (size_t i = 0; i < info.note.size(); ++i)
+        {
+            dl->AddText(font, size[i], ImVec2(cx - textW(size[i], info.note[i]) * 0.5f, y), i == 1 ? IM_COL32(255, 220, 120, 255) : IM_COL32(255, 255, 255, 255), info.note[i].c_str());
+            y += size[i] + gap;
+        }
+        return;
+    }
 
     if (info.buttonCount == 0)
     {

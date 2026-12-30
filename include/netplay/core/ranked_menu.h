@@ -34,6 +34,7 @@ struct DialogInfo
     std::string title;     // main message
     std::string detail;    // second line (opponent, rank)
     std::string hint;      // small key help
+    std::vector<std::string> note;   // several lines, drawn as a box at the bottom centre (nothing to answer): the server has paused the search
     std::string buttons[3];  // empty = not shown (the third one: result screen only, "stop searching too")
     std::string modeTag;     // "Ranked Match" / "Free Match" label on top of the match-found windows (empty = none)
     bool modeRanked = false; // colours of that window: ranked = gold, free = light blue

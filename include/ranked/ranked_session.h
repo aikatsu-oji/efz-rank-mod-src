@@ -2,6 +2,7 @@
 // Ranked-match session state machine (stage 3: search, found, accept/decline, cancel, maintenance notice;
 // stage 4: match.start -> connecting/playing -> result).
 // Pure logic: no I/O. The caller feeds connection events and server messages, and sends what TakeOutbox() returns.
+#include "ranked/search_pause.h"
 #include "ranked/titles.h"
 #include <cstdint>
 #include <string>
@@ -90,6 +91,10 @@ public:
     bool Cancel();
     bool Accept();
     bool Decline();
+    // Search pause (queue.paused): Search() refuses until it is over. Kept through Reset() (a reconnect does not end it).
+    bool TakePaused() { const bool p = m_pausedNew; m_pausedNew = false; return p; }   // true once per message
+    const SearchPause& Pause() const { return m_pause; }
+    void ClearPause() { m_pause = SearchPause(); m_pausedNew = false; }                // another account
     void ClearMissedOffers() { m_missedOffers = 0; }
     // Lobby chat: send a preset phrase (by number), or ask the server for the recent messages. Both go through the outbox.
     void SayPhrase(int phraseId);
@@ -128,6 +133,8 @@ private:
     bool m_maintenance = false;
     std::string m_maintenanceMessage;
     int m_missedOffers = 0;
+    SearchPause m_pause;
+    bool m_pausedNew = false;
     std::string m_notice;
     bool m_matchReady = false;
     bool m_alert = false;
