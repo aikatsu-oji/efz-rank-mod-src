@@ -58,6 +58,8 @@ if(MSVC)
         src/trial/combo_trial.cpp
         src/trial/trial_runtime.cpp
         src/trial/trial_launch.cpp
+        src/netplay/hooks/origin_return.cpp
+    src/netplay/hooks/return_mute.cpp
         src/trial/command_list.cpp
         src/netplay/hooks/ranked_menu.cpp
         src/netplay/hooks/title_flow.cpp
@@ -123,6 +125,8 @@ add_library(efz_netplay_mod SHARED
     src/trial/combo_trial.cpp
     src/trial/trial_runtime.cpp
     src/trial/trial_launch.cpp
+    src/netplay/hooks/origin_return.cpp
+    src/netplay/hooks/return_mute.cpp
     src/trial/command_list.cpp
     src/netplay/core/menu_model.cpp
     src/netplay/core/key_ini.cpp
@@ -179,6 +183,12 @@ target_compile_definitions(efz_netplay_mod PRIVATE NOMINMAX)
 # build is never replaced by a public release. Leave it empty for a release build (the default). It is a cache entry of
 # the build folder, not something stored in the sources:  cmake -DEFZ_BUILD_LABEL=between-games <build folder>
 option(EFZ_COMBO_TRIAL "Compile the combo trial in (in release builds since 0.1.16; the command list is always in)" ON)
+option(EFZ_LOBBY_DEMO "Test only: show a made-up lobby list from lobby_demo.txt (never for a release)" OFF)
+if(EFZ_LOBBY_DEMO)
+    target_compile_definitions(efz_netplay_mod PRIVATE EFZ_LOBBY_DEMO=1)
+    set_source_files_properties(src/netplay/core/lobby_client.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")   # made-up names with Japanese
+    set_source_files_properties(src/netplay/hooks/title_draw_layers.cpp PROPERTIES COMPILE_OPTIONS "/utf-8")
+endif()
 if(EFZ_COMBO_TRIAL)
     target_compile_definitions(efz_netplay_mod PRIVATE EFZ_COMBO_TRIAL=1)
     message(STATUS "Combo trial: ON")
@@ -237,7 +247,7 @@ if(WIN32)
     if(NOT TARGET minhook)
         add_subdirectory("${EFZ_MINHOOK_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/third_party/minhook" EXCLUDE_FROM_ALL)
     endif()
-    target_link_libraries(efz_netplay_mod PRIVATE winmm)
+    target_link_libraries(efz_netplay_mod PRIVATE winmm ole32)
     target_link_libraries(efz_netplay_mod PRIVATE ws2_32)
     target_link_libraries(efz_netplay_mod PRIVATE gdiplus)
     target_link_libraries(efz_netplay_mod PRIVATE d3d9)
@@ -595,6 +605,7 @@ if(BUILD_TESTING AND WIN32)
         src/ranked/ranked_session.cpp
         src/ranked/udp_bridge.cpp
         tests/log_stub.cpp
+        src/netplay/core/i18n_ja.cpp
         src/netplay/core/tls_http_client.cpp)
     foreach(_ranked_exe ranked_tests ranked_probe)
         if(_ranked_exe STREQUAL "ranked_tests")

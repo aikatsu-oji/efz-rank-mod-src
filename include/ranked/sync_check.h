@@ -5,6 +5,7 @@
 // 3 回の評価（1 秒以上あけて）かつ 5 秒以上、同じ値のまま続いたときだけ「ずれた」とする、(3) 値が変われば、数え直す。
 // 相手が応答しない版（ランチャー・古い MOD）のときは、何も届かないので、永久に「待ち」のまま（今までどおり続ける）。
 #include <cstdint>
+#include <string>
 
 namespace ranked
 {
@@ -80,4 +81,18 @@ private:
     int m_badEvals = 0, m_game = 0, m_confirmedGame = 0;
     bool m_mismatch = false, m_heard = false;
 };
+inline const char* AbortNotice(const std::string& reason, const std::string& detail)   // 中断のあと、画面に出す文。理由の後ろに値が付いていても、同じ文にする
+{
+    if (reason == "quit") { return "MATCH ENDED"; }
+    return detail.compare(0, 13, "sync_mismatch") == 0 ? "MATCH VOID - THE SCREENS DIFFERED" : "MATCH ABORTED";
+}
+
+// 食い違いで対戦を無効にしたとき、サーバーへ送る理由。両側の値を入れて、前の対戦の値が残っていたのか、本当にずれたのかを見分ける。
+//   sync_mismatch_<自分: 何本目_P1_P2>_<相手: 何本目_P1_P2>[r]   （40字以内。キャラは番号で、255 = 不明。r = 両側が同じ役割を名乗った）
+inline std::string SyncMismatchDetail(int game, char role, int p1, int p2, int peerGame, char peerRole, int peerP1, int peerP2)
+{
+    const auto num = [](int v) { return "_" + std::to_string(v < 0 ? 0 : (v > 99 ? 99 : v)); };
+    const auto chr = [](int v) { return "_" + std::to_string(v < 0 || v > 255 ? 255 : v); };
+    return "sync_mismatch" + num(game) + chr(p1) + chr(p2) + num(peerGame) + chr(peerP1) + chr(peerP2) + (role == peerRole ? "r" : "");
+}
 }

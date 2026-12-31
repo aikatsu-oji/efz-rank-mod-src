@@ -7,6 +7,7 @@
 #include "mod_version.h"
 #include "netplay/bridge/session_bridge.h"
 #include "netplay/core/i18n.h"
+#include "netplay/core/options_help.h"
 #include "netplay/core/input_utils.h"
 #include "netplay/core/mod_settings.h"
 #include "netplay/core/update_check.h"
@@ -121,6 +122,7 @@ struct State
     std::vector<Category> categories;
     int currentCategoryIndex = -1;
     int scrollOffset = 0;
+    netplay::options_cursor::Cursor cursor = {};
     EditState edit = {};
     ModalOverlayState modal = {};
     DWORD statusExpireTick = 0;
@@ -164,8 +166,9 @@ void BuildCategoryPageRows(Category& category);
 void ApplyRuntimeNetplaySettings();
 bool SaveItemsToDisk();
 void SetSelection(uint32_t screenContext, int selection);
-void EnterCategoryView(uint32_t screenContext, int categoryIndex);
-void ReturnToCategoryRoot(uint32_t screenContext, int focusCategoryIndex);
+std::vector<bool> PageHeaders();
+void ShowCategory(int categoryIndex);
+int CursorSlot();
 void OpenModal(ModalKind kind);
 void OpenRebindModal(int itemIndex);
 void CloseModal();
@@ -193,7 +196,7 @@ void BeginEdit(int itemIndex);
 void CancelEdit();
 bool ValidateUnsignedInteger(const std::string& text);
 bool CommitEdit();
-void ToggleValue(Item& item);
+void ToggleValue(Item& item, int direction = 1);
 std::string GetEditedDisplayValue(const Item& item);
 std::string BuildCategoryLabel(int categoryIndex);
 std::string BuildSettingLabel(const Item& item);
@@ -220,7 +223,12 @@ bool EnterMenu()
 {
     ResetState();
     const bool loaded = LoadItemsFromIni();
-    RebuildMenuEntries();
+    ShowCategory(0);
+    if (g_state.cursor.row >= 0)
+    {
+        g_state.cursor.zone = netplay::options_cursor::Zone::Row;
+    }
+    g_state.spec.defaultSelection = CursorSlot();
     return loaded;
 }
 
@@ -912,29 +920,45 @@ void StartOptionsSlide(int direction)
     g_optionsSlideStartTick = GetTickCount();
 }
 
-void EnterCategoryView(uint32_t screenContext, int categoryIndex)
+std::vector<bool> PageHeaders()
+{
+    std::vector<bool> headers;
+    if (IsValidCategoryIndex(g_state.currentCategoryIndex))
+    {
+        for (const PageRow& row : g_state.categories[static_cast<size_t>(g_state.currentCategoryIndex)].pageRows)
+        {
+            headers.push_back(row.header);
+        }
+    }
+    return headers;
+}
+
+// タブのページを出す。選ぶのは先頭の行。上の段にいたときは、そのまま
+void ShowCategory(int categoryIndex)
 {
     if (!IsValidCategoryIndex(categoryIndex))
     {
+        RebuildMenuEntries();
         return;
     }
-
+    const netplay::options_cursor::Zone zone = g_state.cursor.zone;
     g_state.currentCategoryIndex = categoryIndex;
-    g_state.scrollOffset = 0;
+    g_state.cursor.tab = categoryIndex;
+    netplay::options_cursor::Reset(g_state.cursor, PageHeaders(), kVisibleRowCount);
+    if (zone != netplay::options_cursor::Zone::Row)
+    {
+        g_state.cursor.zone = zone;
+    }
+    g_state.scrollOffset = g_state.cursor.offset;
     RebuildMenuEntries();
-    SetSelection(screenContext, SnapSlotToSelectable(0));
-    StartOptionsSlide(1);
-    mod::Log("OptionsMenu: enter category '%s'", g_state.categories[static_cast<size_t>(categoryIndex)].sectionName.c_str());
 }
 
-void ReturnToCategoryRoot(uint32_t screenContext, int focusCategoryIndex)
+// ゲームのメニューの選択番号。上の段にいるときは、一覧の次の番号
+int CursorSlot()
 {
-    g_state.currentCategoryIndex = -1;
-    g_state.scrollOffset = 0;
-    RebuildMenuEntries();
-    SetSelection(screenContext, focusCategoryIndex);
-    StartOptionsSlide(-1);
-    mod::Log("OptionsMenu: return to category root focus=%d", focusCategoryIndex);
+    return g_state.cursor.zone == netplay::options_cursor::Zone::Row
+        ? g_state.cursor.row - g_state.scrollOffset
+        : GetVisibleContentCount();
 }
 
 void OpenModal(ModalKind kind)
@@ -2289,7 +2313,7 @@ bool CommitEdit()
     return true;
 }
 
-void ToggleValue(Item& item)
+void ToggleValue(Item& item, int direction)
 {
     switch (item.kind)
     {
@@ -2313,12 +2337,9 @@ void ToggleValue(Item& item)
             break;
         }
 
-        ++it;
-        if (it == item.choiceValues.end())
-        {
-            it = item.choiceValues.begin();
-        }
-        item.currentValue = *it;
+        const int count = static_cast<int>(item.choiceValues.size());
+        const int at = static_cast<int>(it - item.choiceValues.begin());
+        item.currentValue = item.choiceValues[static_cast<size_t>((at + (direction < 0 ? count - 1 : 1)) % count)];
         break;
     }
     case ItemKind::Protocol:
@@ -2357,7 +2378,7 @@ bool HandleEditInput(uint32_t screenContext, const uint8_t* inputBytes, bool* es
 
     if (escapeDown != nullptr)
     {
-        *escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        *escapeDown = netplay::input::EscapeDown();
     }
     (void)inputBytes;
 
@@ -2516,6 +2537,21 @@ bool HandleEditInput(uint32_t screenContext, const uint8_t* inputBytes, bool* es
     return true;
 }
 
+// 小窓の Esc。先に「押されている」と記録してから調べると、押した瞬間を取りこぼす（小窓が閉じない）
+bool ModalEscapePressed(bool* escapeDown)
+{
+    return escapeDown != nullptr
+        ? netplay::options_cursor::ModalEscape(escapeDown, netplay::input::EscapeDown(), hooks::IsWindowFocused(hooks::g_hookedWindow))
+        : hooks::ConsumeNetplayEscapeEdge();
+}
+
+// X でも閉じる。キーの取り込みの窓では使わない（X を割り当てられなくなる）
+bool ModalCancelPressed(bool* escapeDown)
+{
+    const bool cancelKey = escapeDown != nullptr && hooks::ConsumeNetplayCancelKey();   // null のときは、下で一緒に見る
+    return ModalEscapePressed(escapeDown) || cancelKey;
+}
+
 bool HandleRebindOverlayInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* inactivityCounter, bool* escapeDown)
 {
     if (!g_state.modal.IsActive() || g_state.modal.kind != ModalKind::Rebind || inactivityCounter == nullptr)
@@ -2523,14 +2559,9 @@ bool HandleRebindOverlayInput(uint32_t screenContext, const uint8_t* inputBytes,
         return false;
     }
 
-    if (escapeDown != nullptr)
-    {
-        *escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-    }
-
     ++(*inactivityCounter);
 
-    bool cancelRequested = hooks::ConsumeNetplayEscapeEdge();
+    bool cancelRequested = ModalEscapePressed(escapeDown);
     cancelRequested = cancelRequested || netplay::input::ConsumeKeyEdge(&g_state.modal.keyDown, VK_ESCAPE);
     if (inputBytes != nullptr)
     {
@@ -2624,14 +2655,9 @@ bool HandleModalOverlayInput(uint32_t screenContext, const uint8_t* inputBytes, 
 
     if (g_state.modal.kind == ModalKind::About)
     {
-        if (escapeDown != nullptr)
-        {
-            *escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-        }
-
         static bool s_openReleasesHeld = false;
         bool openReleasesPressed = false;
-        bool closeRequested = hooks::ConsumeNetplayEscapeEdge();
+        bool closeRequested = ModalCancelPressed(escapeDown);
         for (int playerIndex = 0; playerIndex < 2; ++playerIndex)
         {
             if (inputBytes[playerIndex + 16] == 1 || inputBytes[playerIndex + 18] == 1)
@@ -2672,12 +2698,7 @@ bool HandleModalOverlayInput(uint32_t screenContext, const uint8_t* inputBytes, 
         return true;
     }
 
-    if (escapeDown != nullptr)
-    {
-        *escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-    }
-
-    bool cancelRequested = hooks::ConsumeNetplayEscapeEdge();
+    bool cancelRequested = ModalCancelPressed(escapeDown);
     bool confirmRequested = false;
     const int optionCount = g_state.modal.kind == ModalKind::Exit ? 3 : 2;
     for (int playerIndex = 0; playerIndex < 2; ++playerIndex)
@@ -2871,8 +2892,11 @@ std::string BuildRowLabel(NetplayMenuAction action)
     return TruncateLabel(primary + separator + secondary, 26);
 }
 
-std::string BuildFooterText(NetplayMenuAction selectedAction)
+std::string BuildFooterText(NetplayMenuAction)
 {
+    const NetplayMenuAction selectedAction = g_state.cursor.zone != netplay::options_cursor::Zone::Row
+        ? NetplayMenuAction::BackToMain
+        : static_cast<NetplayMenuAction>(static_cast<int>(NetplayMenuAction::OptionRow0) + CursorSlot());
     if (!g_state.statusMessage.empty() && GetTickCount() < g_state.statusExpireTick)
     {
         return Tr(g_state.statusMessage);
@@ -2892,17 +2916,22 @@ std::string BuildFooterText(NetplayMenuAction selectedAction)
         return FormatText(Tr("Edit %s"), Tr(PrettyKeyLabel(item.keyName)).c_str()) + "\n" + actionText;
     }
 
-    if (selectedAction == NetplayMenuAction::BackToMain)
+    if (g_state.cursor.zone == netplay::options_cursor::Zone::Back)
     {
-        if (IsRootCategoryView())
+        return Tr(HasUnsavedChanges() ? "Exit the options menu.\nA/B=Prompt C=Revert D=Save"
+                                      : "Exit the options menu.\nA/B=Exit C=Revert D=Save");
+    }
+    if (g_state.cursor.zone == netplay::options_cursor::Zone::Tab)
+    {
+        std::string help;
+        if (IsValidCategoryIndex(g_state.currentCategoryIndex))
         {
-            if (HasUnsavedChanges())
-            {
-                return Tr("Exit the options menu.\nA/B=Prompt C=Revert D=Save");
-            }
-            return Tr("Exit the options menu.\nA/B=Exit C=Revert D=Save");
+            const Category& category = g_state.categories[static_cast<size_t>(g_state.currentCategoryIndex)];
+            help = category.tooltipSummary.empty()
+                ? FormatText(Tr("Adjust %s settings."), Tr(PrettySectionLabel(category.sectionName)).c_str())
+                : Tr(category.tooltipSummary);
         }
-        return Tr("Return to category list.\nA/B=Back C=Revert D=Save");
+        return help + "\n" + Tr("C=Revert D=Save");
     }
 
     const VisibleEntry visible = GetVisibleEntryForAction(selectedAction);
@@ -2938,7 +2967,7 @@ std::string BuildFooterText(NetplayMenuAction selectedAction)
     const Item& item = g_state.items[static_cast<size_t>(visible.itemIndex)];
     std::string help = item.tooltipSummary.empty()
         ? FormatText(Tr("Adjust %s."), Tr(PrettyKeyLabel(item.keyName)).c_str())
-        : Tr(item.tooltipSummary);
+        : Tr(netplay::options_help::Pick(item.tooltipSummary, item.sectionName, item.keyName, netplay::i18n::IsTranslationActive()));
     if (IsKeyBindingEditable(item))
     {
         return help + " " + Tr("Pad bindings only work when that controller is assigned to a player.")
@@ -2966,39 +2995,10 @@ bool HandleVerticalNavigation(int currentSelection, int delta, int* outNextSelec
         return false;
     }
 
-    const int visibleCount = GetVisibleContentCount();
-    const int backSelection = visibleCount;
-    if (visibleCount <= 0)
-    {
-        *outNextSelection = 0;
-        return true;
-    }
-
-    const int direction = delta > 0 ? 1 : -1;
-    int searchFrom;
-    if (currentSelection >= 0 && currentSelection < visibleCount)
-    {
-        searchFrom = g_state.scrollOffset + currentSelection + direction;
-    }
-    else if (direction > 0)
-    {
-        searchFrom = 0;
-    }
-    else
-    {
-        searchFrom = GetCurrentContentCount() - 1;
-    }
-
-    const int target = FindSelectableContentIndex(searchFrom, direction);
-    if (target < 0)
-    {
-        *outNextSelection = backSelection;
-        return true;
-    }
-
-    ScrollContentIndexIntoView(target);
+    netplay::options_cursor::Vertical(g_state.cursor, PageHeaders(), kVisibleRowCount, delta);
+    g_state.scrollOffset = g_state.cursor.offset;
     RebuildMenuEntries();
-    *outNextSelection = target - g_state.scrollOffset;
+    *outNextSelection = CursorSlot();
     return true;
 }
 
@@ -3020,6 +3020,7 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
         return true;
     }
 
+    SetSelection(screenContext, CursorSlot());
     const bool escapePressed = hooks::ConsumeNetplayEscapeEdge();
     bool cancelPressed = escapePressed;
     for (int playerIndex = 0; playerIndex < 2; ++playerIndex)
@@ -3027,60 +3028,32 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
         auto* const inputLatch =
             reinterpret_cast<uint8_t*>(screenContext + netplay::constants::kOffsetInputLatchP1 + playerIndex);
         const int8_t horizontal = static_cast<int8_t>(inputBytes[playerIndex + 12]);
-        if (horizontal != 0 && !IsRootCategoryView() && GetCurrentContentCount() > kVisibleRowCount)
+        if (horizontal != 0)
         {
             *inactivityCounter = 0;
             if (*inputLatch == 0)
             {
-                const int pageSize = kVisibleRowCount;
-                const int contentCount = GetCurrentContentCount();
-                const int maxScroll = (std::max)(0, contentCount - pageSize);
-                const int currentSelection =
-                    static_cast<int>(*reinterpret_cast<int8_t*>(screenContext + netplay::constants::kOffsetMenuSelection));
-                const int currentContent =
-                    (std::min)(g_state.scrollOffset + (std::max)(currentSelection, 0), contentCount - 1);
-
-                // Left/right moves between section headers; pages when the category has none.
-                int sectionStart = currentContent;
-                while (sectionStart >= 0 && !IsContentIndexHeader(sectionStart))
+                namespace oc = netplay::options_cursor;
+                const oc::Result result = oc::Horizontal(g_state.cursor, static_cast<int>(g_state.categories.size()), horizontal);
+                bool changed = result == oc::Result::TabChanged || result == oc::Result::Moved;
+                if (result == oc::Result::TabChanged)
                 {
-                    --sectionStart;
+                    ShowCategory(g_state.cursor.tab);
                 }
-                int targetHeader = horizontal > 0 ? currentContent + 1 : sectionStart - 1;
-                while (targetHeader >= 0 && targetHeader < contentCount && !IsContentIndexHeader(targetHeader))
+                else if (result == oc::Result::Value)
                 {
-                    targetHeader += horizontal > 0 ? 1 : -1;
+                    const int itemIndex = GetItemIndexForAction(static_cast<NetplayMenuAction>(
+                        static_cast<int>(NetplayMenuAction::OptionRow0) + CursorSlot()));
+                    if (itemIndex >= 0 && IsToggleEditable(g_state.items[static_cast<size_t>(itemIndex)]))
+                    {
+                        ToggleValue(g_state.items[static_cast<size_t>(itemIndex)], horizontal);
+                        changed = true;
+                    }
                 }
-                const bool haveTarget = targetHeader >= 0 && targetHeader < contentCount;
-
-                const int currentPageStart = (g_state.scrollOffset / pageSize) * pageSize;
-                int nextScroll = g_state.scrollOffset;
-                if (haveTarget)
+                if (changed)
                 {
-                    nextScroll = (std::min)(maxScroll, targetHeader);
-                }
-                else if (sectionStart < 0)
-                {
-                    nextScroll = horizontal > 0
-                        ? (std::min)(maxScroll, currentPageStart + pageSize)
-                        : (std::max)(0, currentPageStart - pageSize);
-                }
-
-                if (haveTarget || nextScroll != g_state.scrollOffset)
-                {
-                    g_state.scrollOffset = nextScroll;
-                    RebuildMenuEntries();
-                    SetSelection(
-                        screenContext,
-                        SnapSlotToSelectable(
-                            haveTarget
-                                ? targetHeader + 1 - g_state.scrollOffset
-                                : (std::min)(currentSelection, GetVisibleContentCount() - 1)));
+                    SetSelection(screenContext, CursorSlot());
                     hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-                    mod::Log(
-                        "OptionsMenu: page %s scroll=%d",
-                        horizontal > 0 ? "forward" : "back",
-                        g_state.scrollOffset);
                 }
                 *inputLatch = 1;
             }
@@ -3117,14 +3090,7 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
     {
         hooks::PlayUiSound(screenContext, netplay::constants::kSfxConfirm);
         *inactivityCounter = 0;
-        if (IsRootCategoryView())
-        {
-            RequestExitOptionsMenu(screenContext);
-        }
-        else
-        {
-            ReturnToCategoryRoot(screenContext, g_state.currentCategoryIndex);
-        }
+        RequestExitOptionsMenu(screenContext);
         return true;
     }
 
@@ -3133,36 +3099,28 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
 
 bool ExecuteAction(uint32_t screenContext, NetplayMenuAction action)
 {
-    if (action == NetplayMenuAction::BackToMain)
-    {
-        if (IsRootCategoryView())
-        {
-            RequestExitOptionsMenu(screenContext);
-        }
-        else
-        {
-            ReturnToCategoryRoot(screenContext, g_state.currentCategoryIndex);
-        }
-        return true;
-    }
-
-    if (!IsVisibleRowAction(action))
+    if (action != NetplayMenuAction::BackToMain && !IsVisibleRowAction(action))
     {
         return false;
     }
 
-    const VisibleEntry visible = GetVisibleEntryForAction(action);
-    if (visible.kind == VisibleEntryKind::Category)
+    // 何を決定したかは、ゲームの選択番号ではなく、こちらの選択で決める
+    if (g_state.cursor.zone == netplay::options_cursor::Zone::Back)
     {
-        EnterCategoryView(screenContext, visible.categoryIndex);
+        RequestExitOptionsMenu(screenContext);
+        return true;
+    }
+    if (g_state.cursor.zone == netplay::options_cursor::Zone::Tab)
+    {
+        netplay::options_cursor::Vertical(g_state.cursor, PageHeaders(), kVisibleRowCount, 1);
+        g_state.scrollOffset = g_state.cursor.offset;
+        RebuildMenuEntries();
+        SetSelection(screenContext, CursorSlot());
         return true;
     }
 
-    if (visible.kind == VisibleEntryKind::Header)
-    {
-        return true;
-    }
-
+    const VisibleEntry visible = GetVisibleEntryForAction(static_cast<NetplayMenuAction>(
+        static_cast<int>(NetplayMenuAction::OptionRow0) + CursorSlot()));
     if (visible.kind != VisibleEntryKind::Item
         || visible.itemIndex < 0
         || visible.itemIndex >= static_cast<int>(g_state.items.size()))
@@ -3204,6 +3162,77 @@ bool ExecuteAction(uint32_t screenContext, NetplayMenuAction action)
 
     (void)screenContext;
     return true;
+}
+
+Snapshot GetSnapshot()
+{
+    Snapshot snapshot;
+    for (size_t i = 0; i < g_state.categories.size(); ++i)
+    {
+        const std::string prefix = HasDirtyItemsInCategory(static_cast<int>(i)) ? "* " : "";
+        snapshot.tabs.push_back(prefix + Tr(PrettySectionLabel(g_state.categories[i].sectionName)));
+    }
+    snapshot.cursor = g_state.cursor;
+    snapshot.cursor.offset = g_state.scrollOffset;
+    for (int slot = 0; slot < GetVisibleContentCount(); ++slot)
+    {
+        const NetplayMenuAction action =
+            static_cast<NetplayMenuAction>(static_cast<int>(NetplayMenuAction::OptionRow0) + slot);
+        RowView row;
+        row.header = IsHeaderRowAction(action);
+        row.label = BuildRowPrimaryText(action);
+        row.value = BuildRowSecondaryText(action);
+        snapshot.rows.push_back(std::move(row));
+    }
+    snapshot.more = g_state.scrollOffset + GetVisibleContentCount() < GetCurrentContentCount();
+    snapshot.footer = BuildFooterText(NetplayMenuAction::BackToMain);
+
+    // 小窓。中身は DrawSaveOverlayGdi と同じ
+    const ModalOverlayState& modal = g_state.modal;
+    if (modal.kind == ModalKind::About)
+    {
+        snapshot.modalTitle = Tr("ABOUT");
+        snapshot.modalLines.push_back(netplay::build_info::kDisplayName);
+        snapshot.modalLines.push_back(FormatText(Tr("Version: %s"), (std::string(netplay::build_info::kVersion)
+            + (netplay::build_info::IsTestBuild() ? std::string(" [TEST ") + netplay::build_info::BuildLabel() + "]" : std::string())).c_str()));
+        snapshot.modalLines.push_back(FormatText(Tr("Build: %s"), netplay::build_info::kBuildTimestamp));
+        if (netplay::update_check::HasNewerRelease())
+        {
+            snapshot.modalLines.push_back(FormatText(Tr(netplay::update_check::StatusFormat()), netplay::update_check::StatusVersion().c_str()));
+        }
+        snapshot.modalLines.push_back(Tr("A/B/Esc=Close  D=Open GitHub"));
+    }
+    else if (modal.kind == ModalKind::Rebind)
+    {
+        std::string keyLabel = Tr("Option");
+        std::string currentValue = Tr("(empty)");
+        if (modal.itemIndex >= 0 && modal.itemIndex < static_cast<int>(g_state.items.size()))
+        {
+            const Item& item = g_state.items[static_cast<size_t>(modal.itemIndex)];
+            keyLabel = Tr(PrettyKeyLabel(item.keyName));
+            currentValue = FormatDisplayValue(item);
+        }
+        snapshot.modalTitle = Tr("REBIND KEY");
+        snapshot.modalLines = {keyLabel, Tr("Press a key or pad button to rebind..."),
+                               FormatText(Tr("Current: %s"), currentValue.c_str()), Tr("Esc/B=Cancel")};
+    }
+    else if (modal.kind != ModalKind::None)
+    {
+        const bool isExit = modal.kind == ModalKind::Exit;
+        snapshot.modalTitle = isExit ? Tr("EXIT OPTIONS?") : Tr("SAVE CHANGES?");
+        snapshot.modalLines = {isExit ? Tr("Save before returning?") : Tr("Write EfzRevival.ini?")};
+        snapshot.modalChoices = {Tr("Yes"), Tr("No")};
+        if (isExit)
+        {
+            snapshot.modalChoices.push_back(Tr("Cancel"));
+        }
+        snapshot.modalSelected = modal.selectedOption;
+    }
+    if (!modal.errorMessage.empty())
+    {
+        snapshot.modalError = Tr(modal.errorMessage);
+    }
+    return snapshot;
 }
 
 bool DrawSaveOverlayGdi(uint32_t screenContext, bool /*allowWindowDc*/)

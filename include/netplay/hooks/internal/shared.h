@@ -5,6 +5,7 @@
 #include "netplay/core/constants.h"
 #include "netplay/core/inline_edit.h"
 #include "netplay/core/lobby_client.h"
+#include "netplay/core/lobby_list.h"
 #include "netplay/core/menu_model.h"
 #include "netplay/core/network_endpoint.h"
 #include "netplay/core/patch_utils.h"
@@ -252,6 +253,8 @@ struct StopHostingConfirmState
 extern StopHostingConfirmState g_stopHostingConfirm;
 bool DrawStopHostingConfirmGdi(uint32_t screenContext);
 extern std::unique_ptr<netplay::lobby::LobbySession> g_lobbySession;
+extern netplay::lobby_list::Selection g_lobbySelection;   // ロビーで選んでいる相手（ID で追う）
+void ResetLobbySelection();   // __try のある関数からも呼べるように、関数にする
 extern bool g_lobbyBackgrounded;
 extern bool g_lobbyPresenceLost;
 extern std::string g_lobbyPresenceChallenger;
@@ -288,7 +291,8 @@ bool InstallNetplayWindowHook(uint32_t screenContext);
 bool RemoveNetplayWindowHook();
 bool IsWindowFocused(HWND hwnd);
 bool IsScreenWindowFocused(uint32_t screenContext);
-bool ConsumeNetplayEscapeEdge();
+bool ConsumeNetplayEscapeEdge();   // Esc か、取り消しの X
+bool ConsumeNetplayCancelKey();
 
 int GetCurrentMenuEntryCount();
 int ClampSelectionToCurrentMenu(int selection);

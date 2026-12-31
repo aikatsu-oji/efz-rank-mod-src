@@ -490,6 +490,7 @@ namespace
 {
 std::atomic<bool> g_rankedBusy{false};
 std::atomic<uint32_t> g_rankedBusyTick{0};
+std::atomic<bool> g_rankedSession{false};
 thread_local int t_rankedStartScope = 0;
 }
 
@@ -505,6 +506,8 @@ bool IsRankedMatchBusy()
     if (!g_rankedBusy.load()) { return false; }
     return GetTickCount() - g_rankedBusyTick.load() < 3000u;
 }
+
+bool IsRankedSession() { return g_rankedSession.load(); }
 
 RankedStartScope::RankedStartScope() { ++t_rankedStartScope; }
 RankedStartScope::~RankedStartScope() { --t_rankedStartScope; }
@@ -819,6 +822,7 @@ static bool StartSessionInternal(
     std::snprintf(g_status.nickname, sizeof(g_status.nickname), "%s", nicknameCopy.c_str());
 #endif
 
+    g_rankedSession = t_rankedStartScope != 0;   // before the phase: nobody may take our own session for one of the NETPLAY menu
     SetPhase(NetbridgePhase::Connecting, nullptr);
     g_connectStartTick = GetTickCount();
     takeover::LogRevival102jDeepStep("SessionBridge.StartSession.01.queued", &g_status);

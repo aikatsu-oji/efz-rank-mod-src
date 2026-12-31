@@ -885,6 +885,7 @@ void DrawTransientTextCentered(
 
 bool DrawDelaySetupOverlayGdi(uint32_t screenContext, bool)
 {
+    if (netplay::debug_overlay::IsRtTextAvailable()) { return false; }   // 重ね描き（netplay_views）が描く。これは、重ね描きできないときの形
     static bool s_loggedForCurrentOverlay = false;
     if (!g_netplayMenuState.active || !g_delaySetupOverlay.IsActive())
     {
@@ -1036,6 +1037,7 @@ bool DrawDelaySetupOverlayGdi(uint32_t screenContext, bool)
 
 bool DrawHostingOverlayGdi(uint32_t screenContext, bool)
 {
+    if (netplay::debug_overlay::IsRtTextAvailable()) { return false; }   // 重ね描き（netplay_views）が描く。これは、重ね描きできないときの形
     if (!g_netplayMenuState.active || !g_hostingOverlay.IsActive())
     {
         return false;
@@ -1414,6 +1416,7 @@ static constexpr bool kEnableAsyncHostGameplayOverlay = false;
 
 bool DrawStopHostingConfirmGdi(uint32_t screenContext)
 {
+    if (netplay::debug_overlay::IsRtTextAvailable()) { return false; }   // 重ね描き（netplay_views）が描く。これは、重ね描きできないときの形
     if (!g_netplayMenuState.active || !g_stopHostingConfirm.active)
     {
         return false;
@@ -1565,6 +1568,7 @@ void DrawAsyncHostGameplayOverlay(uint32_t screenContext)
 
 bool DrawJoiningOverlayGdi(uint32_t screenContext, bool)
 {
+    if (netplay::debug_overlay::IsRtTextAvailable()) { return false; }   // 重ね描き（netplay_views）が描く。これは、重ね描きできないときの形
     if (!g_netplayMenuState.active || !g_joiningOverlay.IsActive())
     {
         return false;
@@ -1694,6 +1698,7 @@ bool DrawJoiningOverlayGdi(uint32_t screenContext, bool)
 
 bool DrawSpectateConfirmOverlayGdi(uint32_t screenContext, bool)
 {
+    if (netplay::debug_overlay::IsRtTextAvailable()) { return false; }   // 重ね描き（netplay_views）が描く。これは、重ね描きできないときの形
     static bool s_loggedForCurrentOverlay = false;
     if (!g_netplayMenuState.active || !g_spectateConfirmOverlay.active)
     {

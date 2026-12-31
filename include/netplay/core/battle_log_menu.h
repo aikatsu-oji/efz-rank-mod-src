@@ -106,6 +106,42 @@ struct BattleLogDocument
     std::vector<std::string> characterOptions;
 };
 
+// 重ね描きする画面の中身（文字は、表示する言葉にしてある）
+struct SetRowView
+{
+    std::string when, name, score;
+    int outcome = 0;   // 0 なし / 1 勝ち / 2 負け
+};
+struct GameRowView
+{
+    std::string label, left, rounds, right, duration;
+    int outcome = 0;
+};
+struct Snapshot
+{
+    int view = 0;       // 0 まとめ / 1 セット一覧 / 2 条件 / 3 セットの詳細
+    int selected = 0;   // 画面ごとの項目の番号（GetMenuSpec の並び）
+    std::string headerRight, description, keys;
+    // まとめ
+    std::string section;
+    std::vector<std::pair<std::string, std::string>> stats;
+    std::string recent;
+    std::vector<std::string> buttons;   // まとめ: 4 つ。条件: 2 つ
+    // セット一覧（行は、選べる順）
+    std::string condition, empty;
+    std::vector<SetRowView> sets;
+    int preview = -1;                   // 右に中身を出す行
+    std::string previewTitle, previewMeta, previewScore;
+    std::vector<GameRowView> previewGames;
+    bool hasPrev = false, hasNext = false;
+    // 条件
+    std::vector<std::pair<std::string, std::string>> fields;
+    // 詳細
+    std::string leftName, rightName, score, meta;
+    std::vector<GameRowView> games;
+};
+Snapshot GetSnapshot(int selection);
+
 const netplay::menu::NetplayMenuSpec* GetMenuSpec();
 
 void ResetState();

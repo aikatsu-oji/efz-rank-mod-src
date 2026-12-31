@@ -47,6 +47,11 @@ void ApplyPadLayer(void* gameSystem);       // （使わない。以前の方式
 uint8_t ReservedDik(int player, int slot);  // 0x64 + player*8 + slot（F13〜）
 bool IsReservedDik(uint8_t code);
 void SetSynthLogger(void (*fn)(int player, int slot, int dik, bool down));   // 診断: 合成したキーの押下・解放を知らせる
+// ゲームがキーボードを読むたびに、本物の Esc の扱いを決める（keys は 256 バイト。渡さないときは、keys[1] を消す）。
+// blocked は、mod の画面が上にあって、ゲームに入力が届かない間 true。InstallKeyboardSynth の前に呼ぶ
+bool TestEscDown();   // 試験用の Esc（EFZ_TEST_ESC_FILE）が押されているか。ふだんは false
+bool TestEscOff();    // 試験用: Esc を止める処理を切っているか。ふだんは false
+void SetEscHandler(void (*filter)(uint8_t* keys), bool (*blocked)());
 bool InstallKeyboardSynth(uintptr_t inputManager);   // 入力マネージャー（gameSystem+4 の先）の、キーボード機器の GetDeviceState に、合成を足す
 // 対戦の確認画面: この PC の入力（キーボード・パッドのボタン）を、ゲームが読む前に消す。通信に乗る前に消すので、2台の進み方は、ずれない
 void MaskLocalInput(bool on);

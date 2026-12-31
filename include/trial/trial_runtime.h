@@ -82,6 +82,7 @@ struct AutoPick { bool active = false; int col = 0, row = 0; int color = -1; int
 AutoPick GetAutoPick();                // 安い。毎フレーム呼んでよい
 bool TestPickPending();                // 試験用の台本（EFZ_TRIAL_TEST の pick）: キャラクター選択で、決定を押し続ける
 char TestSelectNext();                 // 試験用の台本（sel:）: キャラクター選択で、次に押すもの（無ければ 0）
+void PressBack();                        // Esc: same as the Cancel button of the open list
 bool MenuOpen();              // 安い。毎フレーム呼んでよい
 void CloseMenu();             // 一覧を閉じる（Start / F9 での開閉用）
 bool ActiveInBattle();        // トライアルの表示が入で、対戦画面にいる（このとき、Start / F9 は、一覧の開閉になる）

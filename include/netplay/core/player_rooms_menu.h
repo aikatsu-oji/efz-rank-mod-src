@@ -2,13 +2,28 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "netplay/core/lobby_client.h"
 #include "netplay/core/menu_model.h"
+#include "netplay/core/rooms_list.h"
 
 namespace netplay::player_rooms
 {
-constexpr int kVisiblePublicRoomSlots = 3;
+// 画面（重ね描き）が読む、いまの様子
+struct Snapshot
+{
+    std::vector<netplay::lobby::PublicRoomSummary> rooms;
+    netplay::rooms_list::Selection selection;
+    bool createPublic = false;
+    bool refreshing = false;
+    bool editingCode = false;
+    std::string codeText;   // 入力中の文字（カーソルつき）
+    std::string codeError;
+};
+Snapshot GetSnapshot();
+// コードの入力を確定したら、そのまま参加する
+void OnRoomCodeCommitted(uint32_t screenContext);
 
 const netplay::menu::NetplayMenuSpec* GetMenuSpec();
 

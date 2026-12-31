@@ -18,6 +18,16 @@ void PrimeKeyState(std::array<uint8_t, 256>* keyDown)
     }
 }
 
+namespace { bool (*g_escapeFilter)(bool) = nullptr; }
+
+void SetEscapeFilter(bool (*filter)(bool)) { g_escapeFilter = filter; }
+
+bool EscapeDown()
+{
+    const bool physical = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    return g_escapeFilter != nullptr ? g_escapeFilter(physical) : physical;
+}
+
 bool ConsumeKeyEdge(std::array<uint8_t, 256>* keyDown, int virtualKey)
 {
     if (keyDown == nullptr || virtualKey < 0 || virtualKey >= 256)
@@ -25,7 +35,7 @@ bool ConsumeKeyEdge(std::array<uint8_t, 256>* keyDown, int virtualKey)
         return false;
     }
 
-    const bool down = (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+    const bool down = virtualKey == VK_ESCAPE ? EscapeDown() : (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
     const size_t keyIndex = static_cast<size_t>(virtualKey);
     const bool pressed = down && (*keyDown)[keyIndex] == 0;
     (*keyDown)[keyIndex] = down ? 1u : 0u;

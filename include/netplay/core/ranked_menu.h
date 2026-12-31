@@ -37,11 +37,13 @@ struct DialogInfo
     std::vector<std::string> note;   // several lines, drawn as a box at the bottom centre (nothing to answer): the server has paused the search
     std::string buttons[3];  // empty = not shown (the third one: result screen only, "stop searching too")
     std::string modeTag;     // "Ranked Match" / "Free Match" label on top of the match-found windows (empty = none)
+    bool modeCustom = false; // custom match: purple
     bool modeRanked = false; // colours of that window: ranked = gold, free = light blue
     int buttonCount = 0;
     int selected = 0;        // highlighted button
     int countdown = -1;      // big number (seconds left), -1 = none
     bool urgent = false;   // a match is waiting for your answer
+    bool searching = false;  // 探している間の帯（最初の画面では、札に出ているので描かない）
     // Result screen between two games (continue / quit / quit and stop searching): buttons[0..2], selected, countdown are used; the rest is below
     bool rematch = false;
     std::string rmMe, rmOpp;         // names (mine / the opponent's)
@@ -59,8 +61,8 @@ struct DialogInfo
     bool settings = false;
     std::string header, tab;
     std::string onlineText;       // Multi Menu only: "Online: 12 ..." (top right). Empty = not known, draw nothing
-    std::string rowLabel[4], rowValue[4];   // 0 Ranked Match / 1 Free Match / 2 Auto Accept / 3 Upload Replays
-    bool rowOn[4] = {false, false, false, false};
+    std::string rowLabel[5], rowValue[5];   // 0 Ranked Match / 1 Free Match / 2 Auto Accept / 3 Upload Replays / 4 Return to Training (ranked::kPanelRows)
+    bool rowOn[5] = {false, false, false, false, false};
     std::string profileName, profileRank;
     std::string help, status, backHint;
     std::string tabs[8];
@@ -148,6 +150,26 @@ struct DialogInfo
     int subSel = -1;
     // Profile screen: the title picker (two rows: the title, and its character / years when it takes one). titleFocus: 0 / 1 = the row with the cursor, -1 = none.
     bool titleEdit = false, titleHasParam = false;
+    // Friends (EFZ Network > Friends). The card on the right is rkcard. stateKind: 0 offline / none, 1 online, 2 searching, 3 in a match
+    struct FriendRow { std::string name, tag, tier, state; int stateKind = 0; std::string btn[2]; };
+    int friendBadge = 0;            // requests waiting: a number on the Friends card and on its heading
+    bool friendsView = false, friendOnHeads = false;
+    std::string friendHeads[4], friendEmpty, friendNote;
+    int friendSection = 0, friendSel = 0, friendCol = 0;   // friendCol: 0 = the name, 1.. = button
+    std::vector<FriendRow> friendRows;
+    // Buttons under another player's profile (empty = none), and the question asked before blocking
+    std::vector<std::string> profBtns;
+    int profBtnSel = -1, profDangerIdx = -1;
+    std::string profState, profNote;
+    bool confirmOn = false;
+    int confirmSel = 1;             // 0 = yes, 1 = cancel
+    bool confirmDanger = true;      // the "yes" button is red (block); blue for a friend request
+    std::string confirmTag;         // label on top of the box (custom match), empty = none
+    bool confirmOnly = false;       // no menu behind: only this box, on top of the game (an invite arrived / waiting for the answer)
+    // The row above those buttons: invite to a custom match (empty = hidden). off = grey, the reason is in profNote
+    std::string profInvite;
+    bool profInviteOff = false, profInviteSel = false;
+    std::string confirmTitle, confirmLine1, confirmLine2, confirmYes, confirmNo;
     bool profView = false;   // another player's profile (from the ranking / players list): the same panel, with a big standing art on the left instead of the multi menu tiles
     bool titleEditing = false;   // the title row is in edit mode (left/right choose; Enter saves, Esc cancels). Not editing: the row only shows the title, and no key changes it
     int titleFocus = -1;
@@ -168,6 +190,22 @@ struct DialogInfo
     bool subReplay = false;   // true: Replays (list on the left, detail card on the right); false: Ranking (my card on the left, list on the right)
 };
 bool HasDialog();                 // cheap; safe to call every frame
+
+// NETPLAY の最初の画面の札に出す、自分の情報と探索の状態（文字は、表示する言語にしてある）
+struct MainCardsInfo
+{
+    std::string name;                       // 空 = まだ分からない
+    std::string rank;                       // 「8級 49pt」、未登録、サーバーにつながらない、など。空 = まだ分からない
+    bool wantRanked = false, wantFree = false;          // 探すスイッチ
+    bool searchingRanked = false, searchingFree = false; // 探している最中
+    int queuedSeconds = 0;
+    bool noticeShown = false;               // 「相手が対戦を取り消しました」などを、下の帯に出している（一言は休む）
+    bool offerPending = false;              // 成立して、答え待ち・接続中
+};
+bool ChatScreenOpen();         // チャットだけの画面が開いている
+std::string ChatKeyLabel();   // チャットを開くキーの表示名
+bool GetMainCardsInfo(MainCardsInfo* out);  // ゲームの毎フレームから呼べる（ロックが取れなければ false）
+void RefreshForMainCards();                 // 最初の画面が出たとき、段位などを取り直す（間隔は空ける）
 // News screen: the overlay tells the menu how far the text can be scrolled (it does the line wrapping, so only it knows). Any thread.
 void ReportNewsScrollMax(int maxScroll);
 // True while a match offer is waiting for the player's answer: the game itself must not see the menu keys.
@@ -194,6 +232,7 @@ bool GetDialog(DialogInfo* out);  // false when nothing to show (or the state is
 // Esc while the settings panel is open: the panel closes and the game never sees the key (so it does not quit).
 // Called from the window procedure for the Esc key messages. Returns true when the message must be swallowed.
 bool CaptureEscKey(bool keyDown, bool keyUp);
+bool NetplayCancelKeyPressed();   // NETPLAY の画面で、キーボードの X が押された瞬間。取り消しの判定のたびに 1 回だけ呼ぶ
 
 // Called every frame from the session bridge tick (menu open or not): keeps the connection, the match and the game in step.
 void BackgroundTick();
@@ -201,6 +240,8 @@ void BackgroundTick();
 // Called right after the game's per-frame update finished (outside the update). Starts the pending "match over" return to the menu there,
 // because the gameplay exit recovery is refused while the update is still running.
 // Called every rendered frame (from the D3D9 overlay): keeps the ranked panel key and the search running on screens where the game input hook is silent (e.g. training).
+bool SpectatorEscPressed(bool physical);   // 観戦の見張りのスレッドから、毎回呼ぶ。true = 観戦をやめる
+void SpectatorEscIdle();                   // 同じ。観戦していない間
 void RenderTick();
 void PostFrameTick();
 

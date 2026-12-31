@@ -1100,16 +1100,14 @@ static bool IsCurrentProcessForeground()
 
 static DWORD WINAPI SpectatorEscWatcherThreadProc(LPVOID)
 {
-    bool escWasDown = false;
     while (InterlockedCompareExchange(&g_spectatorEscWatcherState, 0, 0) != static_cast<LONG>(SpectatorWatcherState::StopRequested))
     {
         if (g_localRoleFlag == kLocalRoleSpectate && g_dllExitProcessPatchesSaved)
         {
             const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0
                 && IsCurrentProcessForeground();
-            const bool escRisingEdge = escDown && !escWasDown;
-            escWasDown = escDown;
-            if (escRisingEdge
+            // mod の画面・窓を閉じる Esc では、観戦をやめない
+            if (netplay::ranked_menu::SpectatorEscPressed(escDown)
                 && InterlockedExchange(&g_spectatorEscRequested, 1) == 0)
             {
                 mod::Log(
@@ -1121,7 +1119,7 @@ static DWORD WINAPI SpectatorEscWatcherThreadProc(LPVOID)
         }
         else
         {
-            escWasDown = false;
+            netplay::ranked_menu::SpectatorEscIdle();
             InterlockedExchange(&g_spectatorEscRequested, 0);
         }
         Sleep(16);   // ~60 Hz on our own thread: no game-clock impact

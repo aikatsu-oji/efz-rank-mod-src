@@ -206,7 +206,7 @@ std::wstring ModSettingsPath(bool dev, const std::wstring& directoryOverride)
 }
 }
 
-bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std::wstring& directoryOverride, std::string* character, ModSettingsMigration* migration)
+bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std::wstring& directoryOverride, std::string* character, ModSettingsMigration* migration, bool* returnTraining)
 {
     const std::wstring path = ModSettingsPath(dev, directoryOverride);
     std::string text;
@@ -216,26 +216,29 @@ bool LoadModSettings(bool* autoAccept, bool* uploadReplays, bool dev, const std:
     bool accept = root.BoolOr("auto_accept", true);
     const bool upload = root.BoolOr("upload_replays", false);
     const std::string chara = root.StringOr("character");
+    const bool training = root.BoolOr("return_training", true);
     ModSettingsMigration result = ModSettingsMigration::None;
     if (root.NumberOr("settings_version", 0.0) < kModSettingsVersion)
     {
         result = accept ? ModSettingsMigration::Marked : ModSettingsMigration::Reset;
         accept = true;
-        if (!SaveModSettings(accept, upload, dev, directoryOverride, chara)) { result = ModSettingsMigration::SaveFailed; }
+        if (!SaveModSettings(accept, upload, dev, directoryOverride, chara, training)) { result = ModSettingsMigration::SaveFailed; }
     }
     if (autoAccept != nullptr) { *autoAccept = accept; }
     if (uploadReplays != nullptr) { *uploadReplays = upload; }
     if (character != nullptr) { *character = chara; }
     if (migration != nullptr) { *migration = result; }
+    if (returnTraining != nullptr) { *returnTraining = training; }
     return true;
 }
 
-bool SaveModSettings(bool autoAccept, bool uploadReplays, bool dev, const std::wstring& directoryOverride, const std::string& character)
+bool SaveModSettings(bool autoAccept, bool uploadReplays, bool dev, const std::wstring& directoryOverride, const std::string& character, bool returnTraining)
 {
     const std::wstring path = ModSettingsPath(dev, directoryOverride);
     if (path.empty()) { return false; }
     const std::string text = "{\"settings_version\":" + std::to_string(kModSettingsVersion) + ",\"auto_accept\":" + (autoAccept ? "true" : "false")
         + ",\"upload_replays\":" + (uploadReplays ? "true" : "false")
+        + ",\"return_training\":" + (returnTraining ? "true" : "false")
         + (character.empty() ? std::string() : std::string(",\"character\":\"") + character + "\"") + "}\n";
     // 一時ファイルに書いてから、置き換える（途中で失敗しても、前の設定が消えない）
     const std::wstring tmp = path + L".tmp";

@@ -1510,6 +1510,11 @@ const char* CurrentStateName()
     return StateToString(g_state);
 }
 
+int CurrentStateNumber()
+{
+    return static_cast<int>(g_state);
+}
+
 bool HasNetplayMenuContinuationPending()
 {
     return CurrentReturnOwnership() == ReturnOwnership::ContinuationPending

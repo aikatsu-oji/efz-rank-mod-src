@@ -2,13 +2,16 @@
 #include "mod_identity.h"
 
 #include "netplay/core/options_keybinds.h"
+#include "ranked/ranked_guard.h"
 
 #include <windows.h>
 #include <mmsystem.h>
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <vector>
 
@@ -665,6 +668,44 @@ void MaskPadState(uintptr_t self, DWORD cb, void* data)
     if (self != 0 && (self == pad1 || self == pad2)) { std::memset(static_cast<uint8_t*>(data) + 48, 0, cb == 80 ? 32 : 128); }
 }
 
+void (*g_escFilter)(uint8_t*) = nullptr;
+bool (*g_escBlocked)() = nullptr;
+
+// 試験用（ふだんは無効）: EFZ_TEST_ESC_FILE のファイルに「押す ms 離す ms 押す ms …」を書くと、ゲームの読み取りの中でだけ、Esc を押したことにする。
+// EFZ_TEST_ESC_OFF があれば、Esc を消す処理を切る（消さないと、ゲームが終了することを確かめる対照）
+std::atomic<bool> g_testEsc{false};
+void AddTestEsc(uint8_t* keys)
+{
+    static const char* const path = std::getenv("EFZ_TEST_ESC_FILE");
+    if (path == nullptr) { return; }
+    static std::vector<int> s_steps;
+    static size_t s_at = 0;
+    static ULONGLONG s_until = 0, s_nextLook = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_at < s_steps.size() && now >= s_until) { if (++s_at < s_steps.size()) { s_until = now + static_cast<ULONGLONG>(s_steps[s_at]); } }
+    if (s_at >= s_steps.size() && now >= s_nextLook)
+    {
+        s_nextLook = now + 50;
+        s_steps.clear(); s_at = 0;
+        std::ifstream in(path);
+        for (int ms = 0; in >> ms;) { s_steps.push_back(ms); }
+        in.close();
+        if (!s_steps.empty()) { s_until = now + static_cast<ULONGLONG>(s_steps[0]); DeleteFileA(path); }
+    }
+    g_testEsc = s_at < s_steps.size() && s_at % 2 == 0;
+    if (g_testEsc.load()) { keys[1] = 0x80; }
+}
+
+}
+bool TestEscOff();
+namespace
+{
+void HandleRealEsc(uint8_t* keys)
+{
+    AddTestEsc(keys);
+    if (g_escFilter != nullptr && !TestEscOff()) { g_escFilter(keys); }
+}
+
 HRESULT WINAPI HookedGetDeviceState(void* self, DWORD cb, LPVOID data)
 {
     HRESULT hr = g_origGetDeviceState(self, cb, data);
@@ -675,6 +716,8 @@ HRESULT WINAPI HookedGetDeviceState(void* self, DWORD cb, LPVOID data)
         std::memset(data, 0, 256);
         hr = S_OK;
     }
+    // 本物の Esc だけを見る（パッドの B から足す Esc より前。パッドが無くても、通る）
+    if (SUCCEEDED(hr) && cb == 256 && data != nullptr && reinterpret_cast<uintptr_t>(self) == g_gameKeyboardDevice) { HandleRealEsc(static_cast<uint8_t*>(data)); }
     if (SUCCEEDED(hr) && cb == 256 && data != nullptr && g_activePadAny && reinterpret_cast<uintptr_t>(self) == g_gameKeyboardDevice)
     {
         for (int o = 0; o < 2; ++o)
@@ -714,28 +757,15 @@ HRESULT WINAPI HookedGetDeviceState(void* self, DWORD cb, LPVOID data)
         // キャラ選択（画面の番号 1）の階層を、A / B の押下で数える: A で 1 段進む（決定・ステージ選択）、B で 1 段戻る。0 段（最初の状態）で B を押したときだけ、Esc を足す
         // （最初の状態では「中」では戻れず、Esc でしか戻れない。それ以外は「中」だけで、1 つ手前に戻れる）。キーボードの押下も、同じ入力から数える。
         {
-            static int depth = 0;
-            static uint8_t lastIdx = 0xFF;
-            static bool prevA = false, prevB = false;
-            static DWORD escAt = 0, escUntil = 0;
-            const DWORD now = GetTickCount();
+            static ranked::SelectBack s_back;
             uint8_t idx = 0xFF;
             __try { idx = *reinterpret_cast<const volatile uint8_t*>(0x00790148); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            if (idx != lastIdx) { depth = 0; lastIdx = idx; escAt = 0; escUntil = 0; prevA = prevB = false; }
             const uint8_t dikA = g_synthDik[0][4], dikB = g_synthDik[0][5];
             const bool aNow = dikA != 0 && (keys[dikA] & 0x80) != 0;
             const bool bNow = dikB != 0 && (keys[dikB] & 0x80) != 0;
-            if (idx == 1)
-            {
-                if (aNow && !prevA && depth < 3) { ++depth; }
-                if (bNow && !prevB)
-                {
-                    if (depth > 0) { --depth; }
-                    else { escAt = now + 90; escUntil = now + 90 + 120; if (g_synthLog != nullptr) { g_synthLog(0, 5, 0x01, true); } }
-                }
-            }
-            prevA = aNow; prevB = bNow;
-            if (idx == 1 && escAt != 0 && now >= escAt && now < escUntil) { keys[0x01] = 0x80; }
+            bool pressed = false;
+            if (s_back.Tick(GetTickCount(), idx, aNow, bNow, g_escBlocked != nullptr && g_escBlocked(), &pressed)) { keys[0x01] = 0x80; }
+            if (pressed && g_synthLog != nullptr) { g_synthLog(0, 5, 0x01, true); }
         }
     }
     if (SUCCEEDED(hr) && data != nullptr)
@@ -818,6 +848,11 @@ void RefreshSynthKeys()
 }
 
 void SetSynthLogger(void (*fn)(int, int, int, bool)) { g_synthLog = fn; }
+
+bool TestEscDown() { return g_testEsc.load(); }
+bool TestEscOff() { static const bool off = std::getenv("EFZ_TEST_ESC_FILE") != nullptr && std::getenv("EFZ_TEST_ESC_OFF") != nullptr; return off; }
+
+void SetEscHandler(void (*filter)(uint8_t*), bool (*blocked)()) { g_escFilter = filter; g_escBlocked = blocked; }
 
 bool InstallKeyboardSynth(uintptr_t inputManager)
 {

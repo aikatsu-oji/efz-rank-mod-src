@@ -1,9 +1,11 @@
 #include "netplay/hooks/internal/shared.h"
+#include "netplay/core/ranked_menu.h"
 
 #include "netplay/bridge/session_bridge.h"
 #include "netplay/bridge/takeover_internal.h"
 #include "netplay/hooks/debug_overlay.h"
 #include "logger.h"
+#include "netplay/core/input_utils.h"
 #include "netplay/core/player_rooms_menu.h"
 
 #include <cstring>
@@ -324,6 +326,7 @@ bool HandleInlineEditInput(uint32_t screenContext, const uint8_t* inputBytes)
 
     const HWND owner = reinterpret_cast<HWND>(*reinterpret_cast<uint32_t*>(screenContext + kOffsetWindowHandle));
     InlineEditValues values = GetInlineEditValuesSnapshot();
+    const NetplayMenuAction editedAction = g_inlineEditState.action;   // 確定すると、状態は消える
     const InlineEditInputResult result =
         netplay::inline_edit::HandleInput(&g_inlineEditState, &values, owner, inputBytes, &g_netplayEscapeDown);
 
@@ -335,6 +338,10 @@ bool HandleInlineEditInput(uint32_t screenContext, const uint8_t* inputBytes)
     case InlineEditInputResult::CommitSuccess:
         ApplyInlineEditValues(values);
         PlayUiSound(screenContext, kSfxConfirm);
+        if (editedAction == NetplayMenuAction::PlayerRoomsEditCode)
+        {
+            netplay::player_rooms::OnRoomCodeCommitted(screenContext);
+        }
         return true;
     case InlineEditInputResult::CommitFailed:
         PlayUiSound(screenContext, kSfxMove);
@@ -613,13 +620,20 @@ bool IsScreenWindowFocused(uint32_t screenContext)
     return IsWindowFocused(hwnd);
 }
 
+// 取り消しの X（マルチメニューと同じ）。ゲームのキーに割り当ててあるときは、そちらを優先して使わない
+bool ConsumeNetplayCancelKey()
+{
+    const bool pressed = netplay::ranked_menu::NetplayCancelKeyPressed();
+    return pressed && IsWindowFocused(g_hookedWindow);
+}
+
 bool ConsumeNetplayEscapeEdge()
 {
-    const bool down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    const bool down = netplay::input::EscapeDown();
     const bool focused = IsWindowFocused(g_hookedWindow);
     const bool pressed = focused && down && !g_netplayEscapeDown;
     g_netplayEscapeDown = down;
-    return pressed;
+    return ConsumeNetplayCancelKey() || pressed;
 }
 
 uintptr_t RuntimeAddress(uintptr_t va)

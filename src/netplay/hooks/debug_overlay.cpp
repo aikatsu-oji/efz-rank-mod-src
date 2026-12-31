@@ -10,6 +10,8 @@
 #include "netplay/core/i18n.h"
 #include "netplay/core/mod_settings.h"
 #include "trial/trial_runtime.h"
+#include "ranked/origin_return.h"
+#include "netplay/hooks/origin_return.h"
 #include "trial/command_list.h"
 #include "trial/combo_trial.h"
 #include "netplay/core/ranked_menu.h"
@@ -17,12 +19,15 @@
 #include "netplay/core/chara_art.h"
 #include "netplay/core/title_plate.h"
 #include "netplay/hooks/menu_query.h"
+#include "netplay/hooks/netplay_views.h"
+#include "netplay/core/main_menu_cards.h"
 #include "netplay_resource_ids.h"
 #include "logger.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx9.h"
 #include "imgui_impl_win32.h"
+#include "ranked/profile_layout.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1304,6 +1309,49 @@ void DrawSilhouette(ImDrawList* dl, const ImVec2& a, const ImVec2& b, ImU32 col)
     dl->AddRectFilled(ImVec2(cx - w * 0.30f, a.y + h * 0.60f), ImVec2(cx + w * 0.30f, b.y), col, r * 0.9f);
 }
 
+// 確認・知らせの箱（フレンド申請・ブロック・カスタムマッチの招待）。ボタンは 0〜2 個（空の文は出さない）
+void DrawConfirmBox(const netplay::ranked_menu::DialogInfo& info, ImDrawList* dl, ImFont* font, float base, float W, float H, int dim)
+{
+    auto textW = [&](float size, const std::string& t) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, t.c_str()).x; };
+    auto fit = [&](float size, const std::string& t, float maxW) { const float w = textW(size, t); return (w > maxW && w > 0.0f) ? size * maxW / w : size; };
+    const ImU32 white = IM_COL32(255, 255, 255, 255);
+    dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(W, H), IM_COL32(0, 0, 0, dim));
+    const float x0 = W * 0.14f, x1 = W * 0.86f, y0 = H * 0.32f, y3 = H * 0.68f;
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y3), IM_COL32(16, 28, 66, 252), 6.0f);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y3), IM_COL32(255, 210, 90, 255), 6.0f, 0, 2.0f);
+    float top = y0;
+    if (!info.confirmTag.empty())
+    {
+        const float ts = base * 0.72f, tw = textW(ts, info.confirmTag), px = ts * 1.1f, py = ts * 0.32f;
+        const ImVec2 a(W * 0.5f - tw * 0.5f - px, y0 - ts * 0.5f - py), b(W * 0.5f + tw * 0.5f + px, y0 + ts * 0.5f + py);
+        dl->AddRectFilled(a, b, IM_COL32(150, 70, 200, 255), 4.0f);
+        dl->AddRect(a, b, IM_COL32(255, 210, 90, 255), 4.0f, 0, 1.4f);
+        dl->AddText(font, ts, ImVec2(W * 0.5f - tw * 0.5f, y0 - ts * 0.5f), white, info.confirmTag.c_str());
+        top += H * 0.012f;
+    }
+    auto centred = [&](const std::string& t, float size, float y, ImU32 col) {
+        if (t.empty()) { return; }
+        const float sz = fit(size, t, x1 - x0 - 24.0f);
+        dl->AddText(font, sz, ImVec2((W - textW(sz, t)) * 0.5f, y), col, t.c_str());
+    };
+    centred(info.confirmTitle, base * 1.15f, top + H * 0.035f, white);
+    centred(info.confirmLine1, base * 0.76f, top + H * 0.125f, IM_COL32(190, 205, 235, 255));
+    centred(info.confirmLine2, base * 0.76f, top + H * 0.170f, IM_COL32(190, 205, 235, 255));
+    const float bw = W * 0.24f, bh = H * 0.066f, by0 = y3 - bh - H * 0.035f;
+    const bool two = !info.confirmYes.empty() && !info.confirmNo.empty();
+    for (int k = 0; k < 2; ++k)
+    {
+        const std::string& t = k == 0 ? info.confirmYes : info.confirmNo;
+        if (t.empty()) { continue; }
+        const float bx = !two ? (W - bw) * 0.5f : k == 0 ? W * 0.5f - bw - 8.0f : W * 0.5f + 8.0f;
+        const bool focus = info.confirmSel == k;
+        dl->AddRectFilled(ImVec2(bx, by0), ImVec2(bx + bw, by0 + bh), focus ? (k == 0 && info.confirmDanger ? IM_COL32(160, 40, 62, 255) : IM_COL32(40, 100, 220, 255)) : IM_COL32(24, 40, 86, 250), 3.0f);
+        dl->AddRect(ImVec2(bx, by0), ImVec2(bx + bw, by0 + bh), focus ? IM_COL32(255, 210, 90, 255) : IM_COL32(90, 120, 180, 220), 3.0f, 0, focus ? 2.6f : 1.2f);
+        const float bs = fit(base * 0.9f, t, bw - 12.0f);
+        dl->AddText(font, bs, ImVec2(bx + (bw - textW(bs, t)) * 0.5f, by0 + (bh - bs) * 0.5f), white, t.c_str());
+    }
+}
+
 void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
 {
     const ImGuiIO& io = ImGui::GetIO();
@@ -1378,6 +1426,16 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 dl->PathClear(); dl->PathArcTo(ImVec2(icx + r * 0.75f, icy + r * 0.95f), r * 0.80f, 3.14159f, 6.28318f, 20); dl->PathFillConvex(inkG);
                 dl->AddCircleFilled(ImVec2(icx - r * 0.45f, icy - r * 0.30f), r * 0.52f, inkG, 24);
                 dl->PathClear(); dl->PathArcTo(ImVec2(icx - r * 0.45f, icy + r * 1.35f), r * 1.05f, 3.14159f, 6.28318f, 24); dl->PathFillConvex(inkG);
+            }
+            else if (netIcons && i == 3)
+            {
+                // フレンド: 同じ大きさの人の形を2人
+                for (int k = -1; k <= 1; k += 2)
+                {
+                    const float ux = icx + k * r * 0.68f;
+                    dl->AddCircleFilled(ImVec2(ux, icy - r * 0.42f), r * 0.45f, inkG, 24);
+                    dl->PathClear(); dl->PathArcTo(ImVec2(ux, icy + r * 1.1f), r * 0.72f, 3.14159f, 6.28318f, 20); dl->PathFillConvex(inkG);
+                }
             }
             else if (netIcons)
             {
@@ -1632,10 +1690,21 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
     }
     else if (info.netCards)
     {
-        // EFZ Network: 背の高いカードを3枚（ランキング / リプレイ / プレイヤー）
-        const float tileW = W * 0.20f, tileH = H * 0.60f, tgap = W * 0.035f;
-        const float totalW = tileW * 3.0f + tgap * 2.0f;
-        drawTiles((W - totalW) * 0.5f, y2 + H * 0.10f, tileW, tileH, tgap, info.multiSel, false, false, true);
+        // EFZ Network: 背の高いカードを3枚（ランキング / リプレイ / プレイヤー）。サーバーにフレンドがあれば、4枚目
+        const float nc = info.multiTile[3].empty() ? 3.0f : 4.0f;
+        const float tileW = W * (nc > 3.0f ? 0.19f : 0.20f), tileH = H * 0.60f, tgap = W * (nc > 3.0f ? 0.025f : 0.035f);
+        const float totalW = tileW * nc + tgap * (nc - 1.0f);
+        const float cx0 = (W - totalW) * 0.5f, cy0 = y2 + H * 0.10f;
+        drawTiles(cx0, cy0, tileW, tileH, tgap, info.multiSel, false, false, true);
+        if (nc > 3.0f && info.friendBadge > 0)
+        {
+            // 届いた申請の数
+            const std::string n = std::to_string(info.friendBadge);
+            const float ns = base * 0.9f, br = ns * 0.75f;
+            const ImVec2 bc(cx0 + totalW - br * 0.4f, cy0 + br * 0.4f);
+            dl->AddCircleFilled(bc, br, IM_COL32(226, 54, 68, 255), 24);
+            dl->AddText(font, ns, ImVec2(bc.x - textW(ns, n) * 0.5f, bc.y - ns * 0.5f), white, n.c_str());
+        }
     }
     else if (info.newsView)
     {
@@ -1728,7 +1797,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
     else if (info.subFull)
     {
         // ランキング: 左に自分のカード、右に順位の行。リプレイ: 左に一覧、右に選んだ1件の詳細（SF6 の並び）。選んだ行は、白く強調
-        const float stripH = info.subReplay ? H * 0.075f : 0.0f;
+        const float stripH = (info.subReplay || info.friendsView) ? H * 0.075f : 0.0f;
         const float top = y1 + H * 0.04f + stripH, bottom = H * 0.865f;
         if (info.subReplay)
         {
@@ -1757,6 +1826,88 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 dl->AddText(font, ps, ImVec2(px0, cy0 + (ch - ps) * 0.5f), white, info.subPage.c_str());
                 dl->AddTriangleFilled(ImVec2(px0 - 8.0f - ah * 1.4f, pcy), ImVec2(px0 - 8.0f, pcy - ah), ImVec2(px0 - 8.0f, pcy + ah), info.subPrev ? on : off);
                 dl->AddTriangleFilled(ImVec2(px1 + ah * 1.4f, pcy), ImVec2(px1, pcy - ah), ImVec2(px1, pcy + ah), info.subNext ? on : off);
+            }
+        }
+        if (info.friendsView)
+        {
+            const float flistL = mx, flistR = W * 0.60f;
+            // 4 つの見出し
+            float cx = mx;
+            const float cy0 = y1 + H * 0.025f, ch = H * 0.052f, cs = base * 0.8f;
+            for (int k = 0; k < 4; ++k)
+            {
+                const bool on = info.friendSection == k;
+                const bool cur = on && info.friendOnHeads;
+                const bool badge = k == 1 && info.friendBadge > 0;
+                const float cw = textW(cs, info.friendHeads[k]) + 24.0f + (badge ? ch : 0.0f);
+                dl->AddRectFilled(ImVec2(cx, cy0), ImVec2(cx + cw, cy0 + ch), on ? IM_COL32(238, 244, 253, 255) : IM_COL32(12, 22, 52, 235), 3.0f);
+                dl->AddRect(ImVec2(cx, cy0), ImVec2(cx + cw, cy0 + ch), cur ? IM_COL32(255, 210, 90, 255) : IM_COL32(80, 110, 175, 210), 3.0f, 0, cur ? 2.6f : 1.2f);
+                dl->AddText(font, cs, ImVec2(cx + 12.0f, cy0 + (ch - cs) * 0.5f), on ? IM_COL32(10, 24, 62, 255) : white, info.friendHeads[k].c_str());
+                if (badge)
+                {
+                    const std::string n = std::to_string(info.friendBadge);
+                    const ImVec2 bc(cx + cw - ch * 0.55f, cy0 + ch * 0.5f);
+                    dl->AddCircleFilled(bc, ch * 0.36f, IM_COL32(226, 54, 68, 255), 20);
+                    dl->AddText(font, cs * 0.9f, ImVec2(bc.x - textW(cs * 0.9f, n) * 0.5f, bc.y - cs * 0.45f), white, n.c_str());
+                }
+                cx += cw + 6.0f;
+            }
+            const int total = static_cast<int>(info.friendRows.size());
+            const int vis = netplay::ranked_menu::kRankPageRows;
+            const float gap = H * 0.010f, rowH = (bottom - top + gap) / static_cast<float>(vis) - gap, skew = H * 0.018f;
+            const int first = (std::max)(0, info.friendSel) / vis * vis;
+            for (int k = 0; k < vis && first + k < total; ++k)
+            {
+                const int i = first + k;
+                const auto& r = info.friendRows[static_cast<size_t>(i)];
+                const bool sel = i == info.friendSel;
+                const float y = top + k * (rowH + gap);
+                const ImVec2 a(flistL + skew, y), b(flistR, y), c2(flistR - skew, y + rowH), d(flistL, y + rowH);
+                dl->AddQuadFilled(a, b, c2, d, sel ? IM_COL32(238, 244, 253, 255) : IM_COL32(12, 22, 52, 235));
+                dl->AddQuad(a, b, c2, d, sel ? IM_COL32(255, 210, 90, 255) : IM_COL32(80, 110, 175, 210), sel ? 2.6f : 1.4f);
+                const ImU32 nameC = sel ? IM_COL32(10, 24, 62, 255) : white;
+                const ImU32 subC = sel ? IM_COL32(60, 80, 130, 255) : IM_COL32(170, 190, 225, 255);
+                const ImU32 dot = r.stateKind == 1 ? IM_COL32(90, 220, 130, 255) : r.stateKind == 2 ? IM_COL32(255, 180, 70, 255) : r.stateKind == 3 ? IM_COL32(235, 90, 90, 255) : IM_COL32(110, 118, 145, 255);
+                dl->AddCircleFilled(ImVec2(flistL + skew + 12.0f, y + rowH * 0.5f), rowH * 0.11f, dot, 16);
+                // ボタンは右端から
+                float bx1 = flistR - skew - 8.0f;
+                for (int j = 1; j >= 0; --j)
+                {
+                    if (r.btn[j].empty()) { continue; }
+                    const float bs = base * 0.74f, bw = textW(bs, r.btn[j]) + 16.0f, bx0 = bx1 - bw;
+                    const bool focus = sel && info.friendCol == j + 1;
+                    dl->AddRectFilled(ImVec2(bx0, y + rowH * 0.18f), ImVec2(bx1, y + rowH * 0.82f), focus ? IM_COL32(40, 100, 220, 255) : (sel ? IM_COL32(190, 205, 235, 255) : IM_COL32(24, 40, 86, 235)), 3.0f);
+                    dl->AddRect(ImVec2(bx0, y + rowH * 0.18f), ImVec2(bx1, y + rowH * 0.82f), focus ? IM_COL32(255, 210, 90, 255) : IM_COL32(90, 120, 180, 220), 3.0f, 0, focus ? 2.6f : 1.2f);
+                    dl->AddText(font, bs, ImVec2(bx0 + 8.0f, y + (rowH - bs) * 0.5f), focus ? white : (sel ? IM_COL32(10, 24, 62, 255) : white), r.btn[j].c_str());
+                    bx1 = bx0 - 6.0f;
+                }
+                const float tx = flistL + skew + 24.0f;
+                if (!r.state.empty())
+                {
+                    const float ss = base * 0.64f, sw = textW(ss, r.state);
+                    dl->AddText(font, ss, ImVec2(bx1 - 4.0f - sw, y + (rowH - ss) * 0.5f), subC, r.state.c_str());
+                    bx1 -= sw + 12.0f;
+                }
+                const float room = (std::max)(30.0f, bx1 - tx);
+                const float n1 = fit(base * 0.90f, r.name, room);
+                dl->AddText(font, n1, ImVec2(tx, y + 2.0f), nameC, r.name.c_str());
+                const std::string sub = r.tag.empty() ? r.tier : r.tag + "  " + r.tier;
+                const float n2 = fit(base * 0.66f, sub, room);
+                dl->AddText(font, n2, ImVec2(tx, y + rowH - n2 - 3.0f), subC, sub.c_str());
+            }
+            if (first > 0) { dl->AddTriangleFilled(ImVec2(flistR - 20.0f, top - 10.0f), ImVec2(flistR - 28.0f, top - 2.0f), ImVec2(flistR - 12.0f, top - 2.0f), IM_COL32(170, 190, 225, 255)); }
+            if (first + vis < total) { dl->AddTriangleFilled(ImVec2(flistR - 20.0f, bottom + 12.0f), ImVec2(flistR - 28.0f, bottom + 4.0f), ImVec2(flistR - 12.0f, bottom + 4.0f), IM_COL32(170, 190, 225, 255)); }
+            if (!info.friendEmpty.empty())
+            {
+                const float es = fit(base * 0.85f, info.friendEmpty, flistR - flistL);
+                dl->AddText(font, es, ImVec2(flistL + 4.0f, top + H * 0.02f), IM_COL32(190, 205, 235, 255), info.friendEmpty.c_str());
+            }
+            if (!info.friendNote.empty())
+            {
+                // 右上（画面の見出しの右）。下は、区切りの線と操作の案内がある
+                const float ns = fit(base * 0.8f, info.friendNote, W * 0.6f);
+                const float nw = font->CalcTextSizeA(ns, FLT_MAX, 0.0f, info.friendNote.c_str()).x;
+                dl->AddText(font, ns, ImVec2(W * 0.975f - nw, H * 0.05f), IM_COL32(255, 220, 120, 255), info.friendNote.c_str());
             }
         }
         // ランキング・プレイヤー一覧・リプレイの一覧は、称号のプレートが読めるように、行を高くして、1 ページずつ見せる
@@ -2359,9 +2510,19 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         const bool tight = info.titleEdit;
         float yy = y1 + H * (tight ? 0.018f : 0.025f);
         const ImU32 sub1 = IM_COL32(150, 185, 235, 255), gold = IM_COL32(255, 220, 120, 255), lineC = IM_COL32(80, 110, 175, 200);
-        // ---- バナー: 左に選んだキャラの顔、右に名前・称号・段位
+        // ---- バナー: 左に選んだキャラの顔、右に名前・称号・段位。文字の大きさは固定なので、箱の高さは中身から決める（ranked/profile_layout.h）
+        ranked::ProfileSpacing below;
         {
-            const float bh = (info.prof.userId.empty() ? 0.0f : H * 0.02f) + (info.titleEdit ? H * 0.125f : (info.prof.titleText.empty() ? H * 0.12f : H * 0.165f)) + ((!info.titleEdit && PlateTex(info.prof.titleText) != nullptr) ? base * 0.6f : 0.0f);
+            const std::string sub2 = info.prof.gamesText + (info.prof.ratingText.empty() ? std::string() : std::string("   ") + info.prof.ratingText) + (info.prof.presence.empty() ? std::string() : std::string("   ") + info.prof.presence);
+            const std::string idText = info.prof.userId.empty() ? std::string() : std::string(netplay::i18n::Tr("USER ID")) + "  " + info.prof.userId;
+            ranked::BannerSizes bs2;
+            bs2.H = H; bs2.base = base; bs2.titleRows = info.titleEdit;
+            bs2.title = info.titleEdit || info.prof.titleText.empty() ? ranked::BannerTitle::None : PlateTex(info.prof.titleText) != nullptr ? ranked::BannerTitle::Plate : ranked::BannerTitle::Text;
+            // 高さは、縮める前の大きさで決める（左の顔の大きさ = 文字の幅が、高さで変わるため）
+            bs2.name = base * 1.35f; bs2.titleText = base * 0.8f; bs2.stats = base * 0.85f; bs2.userId = idText.empty() ? 0.0f : base * 0.74f;
+            const ranked::BannerLayout bl = ranked::LayoutBanner(bs2);
+            below = ranked::SpacingBelow(bs2, bl);
+            const float bh = bl.height;
             dl->AddRectFilledMultiColor(ImVec2(px, yy), ImVec2(pr, yy + bh), IM_COL32(22, 50, 120, 255), IM_COL32(52, 96, 190, 255), IM_COL32(40, 80, 170, 255), IM_COL32(16, 38, 100, 255));
             dl->AddRect(ImVec2(px, yy), ImVec2(pr, yy + bh), IM_COL32(120, 170, 240, 220), 0.0f, 0, 1.4f);
             const float pS = bh - 8.0f;
@@ -2396,30 +2557,25 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             dl->AddText(font, ns, ImVec2(tx + 1.5f, yy + 6.0f + 1.5f), IM_COL32(0, 8, 30, 230), info.prof.name.c_str());
             dl->AddText(font, ns, ImVec2(tx, yy + 6.0f), white, info.prof.name.c_str());
             if (rs > 0.0f) { RankText(dl, font, rs, ImVec2(tr - RankWidth(font, rs, info.prof.rankText), yy + 6.0f + (ns - rs) * 0.5f), gold, info.prof.rankText); }
-            float by2 = yy + 6.0f + ns + 6.0f;
-            if (!info.titleEdit && PlateTex(info.prof.titleText) != nullptr)
+            const float by2 = yy + bl.titleY - (bs2.name - ns);   // 名前が縮んだら、称号も詰める
+            if (bs2.title == ranked::BannerTitle::Plate)
             {
-                const float ph = base * 1.6f;
-                DrawPlate(dl, info.prof.titleText, tx, by2, ph, tr - tx);
-                by2 += ph + 4.0f;
+                DrawPlate(dl, info.prof.titleText, tx, by2, bl.titleH, tr - tx);
             }
-            else if (!info.prof.titleText.empty() && !info.titleEdit)
+            else if (bs2.title == ranked::BannerTitle::Text)
             {
                 const float ts = fit(base * 0.8f, info.prof.titleText, (tr - tx) - 14.0f);
                 dl->AddRectFilled(ImVec2(tx, by2), ImVec2(tx + textW(ts, info.prof.titleText) + 12.0f, by2 + ts + 6.0f), IM_COL32(10, 24, 70, 200), 2.0f);
                 dl->AddText(font, ts, ImVec2(tx + 6.0f, by2 + 3.0f), IM_COL32(205, 225, 255, 255), info.prof.titleText.c_str());
-                by2 += ts + 10.0f;
             }
-            const std::string sub2 = info.prof.gamesText + (info.prof.ratingText.empty() ? std::string() : std::string("   ") + info.prof.ratingText) + (info.prof.presence.empty() ? std::string() : std::string("   ") + info.prof.presence);
             const float ss = fit(base * 0.85f, sub2, tr - tx);
             dl->AddText(font, ss, ImVec2(tx, yy + bh - ss - 6.0f), IM_COL32(215, 228, 250, 255), sub2.c_str());
             if (!info.prof.userId.empty())   // 自分のプロフィールだけ: 戦績の行の、すぐ上に、小さく「USER ID …」（先頭と末尾だけに縮めた ID。トークンではない）
             {
-                const std::string idText = std::string(netplay::i18n::Tr("USER ID")) + "  " + info.prof.userId;
                 const float idS = fit(base * 0.74f, idText, tr - tx);
                 dl->AddText(font, idS, ImVec2(tx, yy + bh - ss - 6.0f - idS - 3.0f), IM_COL32(150, 175, 220, 255), idText.c_str());
             }
-            yy += bh + H * 0.014f;
+            yy += bh + below.afterBanner;
         }
         // ---- 基本情報（見出しは出さない: 場所を、戦績と対戦に回す）
         const float colW = pw * 0.52f;
@@ -2472,7 +2628,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             const float dx0 = px + colW + pw * 0.04f, dw = pr - dx0;
             float total = 0.0f;
             for (const auto& sl : info.prof.slices) { total += static_cast<float>(sl.games); }
-            const float R = (std::min)(H * 0.058f, dw * 0.30f);
+            const float R = (std::min)(below.donutR, dw * 0.30f);
             const ImVec2 cc(dx0 + R + 2.0f, blockTop + R + 6.0f);
             static const ImU32 pal[6] = {IM_COL32(50, 120, 235, 255), IM_COL32(235, 90, 170, 255), IM_COL32(230, 235, 245, 255), IM_COL32(255, 200, 80, 255), IM_COL32(100, 220, 160, 255), IM_COL32(140, 150, 175, 255)};
             if (total > 0.0f)
@@ -2508,7 +2664,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                     tx2 += icS + 4.0f;
                 }
                 const std::string g = std::to_string(sl.games);
-                const float gs = base * 0.8f;
+                const float gs = fit(base * 0.8f, g, (std::max)(12.0f, pr - tx2));   // 3 桁以上は、顔に重ならないように縮める
                 if (ci < 0)
                 {
                     const float ns2 = fit(gs, sl.name, (std::max)(20.0f, pr - textW(gs, g) - 6.0f - tx2));
@@ -2519,7 +2675,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             }
             yy = (std::max)(yy, cc.y + R + 4.0f);
         }
-        yy += H * (tight ? 0.004f : 0.008f);
+        yy += below.section;
         // ---- 戦績
         {
             dl->AddText(font, base * 0.85f, ImVec2(px, yy), sub1, netplay::i18n::Tr("Record"));
@@ -2535,12 +2691,12 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
                 dl->AddText(font, ls, ImVec2(px, yy), white, r.label.c_str());
                 dl->AddText(font, ws, ImVec2(wx, yy + (ls - ws) * 0.5f), IM_COL32(205, 218, 240, 255), r.wl.c_str());
                 dl->AddText(font, ls, ImVec2(pr - textW(ls, r.rate), yy), gold, r.rate.c_str());
-                yy += ls * 1.25f;
+                yy += ls * below.linePitch;
             }
         }
-        yy += H * (tight ? 0.004f : 0.008f);
+        yy += below.section;
         // ---- 最近の対戦
-        if (yy < H * 0.76f)
+        if (yy < H * 0.76f && info.profInvite.empty())   // 招待のボタンが出ているときは、そこがボタンの 1 段目
         {
             dl->AddText(font, base * 0.85f, ImVec2(px, yy), sub1, netplay::i18n::Tr("Recent matches"));
             dl->AddLine(ImVec2(px, yy + base * 0.85f + 3.0f), ImVec2(pr, yy + base * 0.85f + 3.0f), lineC, 1.2f);
@@ -2666,9 +2822,9 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
     else
     {
     // スイッチの行（斜めの帯）。選択中は、明るく
-    const float rowH = H * 0.085f;
+    const float rowH = H * ranked::kPanelRowH;
     const float rowW = W * 0.52f;
-    const float gap = H * 0.014f;
+    const float gap = H * ranked::kPanelRowGap;
     const float skew = rowH * 0.22f;
     float y = y2 + H * 0.05f;
     const float firstY = y;
@@ -2692,7 +2848,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             dl->PopClipRect();
         }
     }
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < ranked::kPanelRows; ++i)
     {
         const bool sel = (i == info.selected);
         const ImVec2 a(mx + skew, y), b(mx + rowW, y), c(mx + rowW - skew, y + rowH), d(mx, y + rowH);
@@ -2720,7 +2876,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
             // ランク・フリー（探す）と、確認・リプレイ（そのほか）の間に、細い点線
             const float sy = y + gap * 0.9f;
             for (float x = mx; x < mx + rowW - 4.0f; x += 8.0f) { dl->AddLine(ImVec2(x, sy), ImVec2(x + 3.0f, sy), IM_COL32(110, 140, 205, 190), 1.4f); }
-            y += gap * 2.2f;
+            y += gap * ranked::kPanelRowSplit;
         }
     }
 
@@ -2745,7 +2901,7 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
     // 右: 自分のプロフィール
     {
         const float px = W * 0.66f, pw = W * 0.29f;
-        const float ph = rowH * 4.0f + gap * 3.0f;
+        const float ph = H * ranked::PanelRowsHeight();
         if (info.charChosen >= 0)
         {
             // キャラを選んでいるとき: PLAYER の枠は無し。立ち絵を大きく出して、右下に、名前と段位を重ねる
@@ -2845,9 +3001,10 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         }
         std::string right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.tabIndex == 0 ? "Up/Down: select   Left/Right: change   Down(end): Back" : "Left/Right: tabs   Up: tab row   Down: Back"));
         if (info.multiGrid || info.netCards) { right = info.backHint + std::string("      ") + netplay::i18n::Tr("Left/Right: select   Enter: open   Esc: close"); }
+        else if (info.friendsView) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.friendOnHeads ? "Left/Right: section   Down: list   Esc: back" : "Up/Down: select   Left/Right: button   Enter: open   Esc: back")); }
         else if (info.subFull) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.subReplayList ? "Up/Down: select   Left/Right: page   Enter: open   Esc: back" : info.subReplay ? "Left/Right: page / button   Enter: open / press" : info.subRank ? "Up/Down: select   Left/Right: page   Enter: profile   Esc: back" : "Up/Down: select   Esc: back")); }
         else if (info.tabless && info.titleEdit) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.titleEditing ? "Up/Down: select   Left/Right: page   Enter: choose   Esc: back" : "Enter: change title   Down: Back   Esc: back")); }
-        else if (info.tabless) { right = info.backHint + "      " + std::string(netplay::i18n::Tr("Down: Back   Esc: back")); }
+        else if (info.tabless) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.profBtns.empty() ? "Down: Back   Esc: back" : "Up: buttons   Down: Back   Esc: back")); }
         if (info.newsView) { right = info.backHint + "      " + std::string(netplay::i18n::Tr("Up/Down: scroll   Enter: back")); }
         if (info.chatOnly) { right = info.backHint + "      " + std::string(netplay::i18n::Tr(info.chatPicker ? "Left/Right: category   Up/Down: select   Enter: send   Esc: back" : "Enter: phrases   Down: Back   Esc: close")); }
         const float rs = fit(base * 0.8f, right, btnEndX > 0.0f ? std::max(60.0f, std::min(maxW * 0.7f, W - mx - btnEndX - 8.0f)) : maxW * 0.7f);
@@ -2871,6 +3028,43 @@ void DrawSettingsScreen(const netplay::ranked_menu::DialogInfo& info)
         dl->AddText(font, rs, ImVec2(W - mx - rw, by + 3.0f), IM_COL32(170, 190, 225, 255), right.c_str());
         }
     }
+
+    if (info.profView && !info.profBtns.empty())
+    {
+        // 相手のプロフィールの下: フレンド申請・ブロックなど。右半分（パネル）の下端に並べる
+        const float px = panelL + W * 0.055f, pr = W - W * 0.03f;
+        const float by0 = H * 0.815f, bh = H * 0.062f, bgap = 8.0f;
+        if (!info.profInvite.empty())
+        {
+            const float iy = by0 - bh - H * 0.010f;   // 1 段目: 横いっぱい
+            const bool focus = info.profInviteSel, off = info.profInviteOff;
+            dl->AddRectFilled(ImVec2(px, iy), ImVec2(pr, iy + bh), off ? (focus ? IM_COL32(60, 66, 84, 255) : IM_COL32(30, 34, 48, 250)) : focus ? IM_COL32(40, 100, 220, 255) : IM_COL32(24, 40, 86, 250), 3.0f);
+            dl->AddRect(ImVec2(px, iy), ImVec2(pr, iy + bh), focus ? IM_COL32(255, 210, 90, 255) : off ? IM_COL32(70, 80, 100, 220) : IM_COL32(90, 120, 180, 220), 3.0f, 0, focus ? 2.6f : 1.2f);
+            const float is = fit(base * 0.86f, info.profInvite, pr - px - 14.0f);
+            dl->AddText(font, is, ImVec2(px + (pr - px - textW(is, info.profInvite)) * 0.5f, iy + (bh - is) * 0.5f), off ? IM_COL32(140, 146, 160, 255) : white, info.profInvite.c_str());
+        }
+        const float bw = (pr - px - bgap * (info.profBtns.size() - 1)) / static_cast<float>(info.profBtns.size());
+        for (size_t i = 0; i < info.profBtns.size(); ++i)
+        {
+            const float x0 = px + i * (bw + bgap);
+            const bool focus = info.profBtnSel == static_cast<int>(i);
+            const bool danger = info.profDangerIdx == static_cast<int>(i);
+            dl->AddRectFilled(ImVec2(x0, by0), ImVec2(x0 + bw, by0 + bh), focus ? (danger ? IM_COL32(160, 40, 62, 255) : IM_COL32(40, 100, 220, 255)) : (danger ? IM_COL32(74, 30, 52, 250) : IM_COL32(24, 40, 86, 250)), 3.0f);
+            dl->AddRect(ImVec2(x0, by0), ImVec2(x0 + bw, by0 + bh), focus ? IM_COL32(255, 210, 90, 255) : IM_COL32(90, 120, 180, 220), 3.0f, 0, focus ? 2.6f : 1.2f);
+            const float bs = fit(base * 0.86f, info.profBtns[i], bw - 10.0f);
+            dl->AddText(font, bs, ImVec2(x0 + (bw - textW(bs, info.profBtns[i])) * 0.5f, by0 + (bh - bs) * 0.5f), white, info.profBtns[i].c_str());
+        }
+        const std::string line = !info.profNote.empty() ? info.profNote : info.profState;
+        const float headR = panelL + W * 0.035f + W * 0.02f + textW(hSize, info.header);
+        if (!line.empty())
+        {
+            const float ls = fit(base * 0.76f, line, pr - headR - 8.0f);   // 見出しに重ねない
+            const float lw = textW(ls, line);
+            // 右上（「プロフィール」の見出しの右）。下は、最近の対戦で埋まる
+            dl->AddText(font, ls, ImVec2(pr - lw, H * 0.05f), IM_COL32(255, 220, 120, 255), line.c_str());
+        }
+    }
+    if (info.confirmOn) { DrawConfirmBox(info, dl, font, base, W, H, 160); }
 
     // 称号の一覧（プロフィールで、称号の行を決定すると開く）。画面の中央に重ねる。画像のある称号はプレート、無いものは文字
     if (info.titleListOpen && !info.titleList.empty())
@@ -3770,8 +3964,10 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
         dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), edgeC, ph * 0.5f);
         dl->AddRectFilled(ImVec2(x0 + 3.0f * u, y0 + 3.0f * u), ImVec2(x0 + pw - 3.0f * u, y0 + ph - 3.0f * u), paper, ph * 0.5f - 3.0f * u);
         dl->AddLine(ImVec2(W * 0.5f - 5.0f * u, cy), ImVec2(W * 0.5f + 5.0f * u, cy), edgeC, 2.0f * u);
-        const int need = (std::max)(1, (std::min)(info.rmNeed, 5));
-        const float r = 5.0f * u, step = 15.0f * u, edge = 20.0f * u, lamps = static_cast<float>(need) * step;
+        const bool endless = info.rmNeed <= 0;   // 本数制限なし: ランプの代わりに、勝ち数を数字で出す
+        const int need = endless ? 0 : (std::min)(info.rmNeed, 5);
+        const float winsW = endless ? (std::max)(width(22.0f * u, std::to_string(info.rmMine)), width(22.0f * u, std::to_string(info.rmTheirs))) + 10.0f * u : 0.0f;
+        const float r = 5.0f * u, step = 15.0f * u, edge = 20.0f * u, lamps = endless ? winsW : static_cast<float>(need) * step;
         for (int side = 0; side < 2; ++side)
         {
             const float dir = side == 0 ? -1.0f : 1.0f;
@@ -3781,6 +3977,12 @@ void DrawBetweenGames(const netplay::ranked_menu::DialogInfo& info, ImDrawList* 
                 const ImVec2 c(W * 0.5f + dir * (edge + step * static_cast<float>(i)), cy);
                 if (i < won) { dl->AddCircleFilled(c, r, amber, 20); }
                 else { dl->AddCircleFilled(c, r, track, 20); dl->AddCircle(c, r - 0.5f * u, idleEdge, 20, 1.0f * u); }
+            }
+            if (endless)
+            {
+                const std::string n = std::to_string(won);
+                const float nw2 = width(22.0f * u, n);
+                text(22.0f * u, side == 0 ? W * 0.5f - 12.0f * u - nw2 : W * 0.5f + 12.0f * u, cy - 11.0f * u, amber, n);
             }
             const std::string& name = side == 0 ? info.rmMe : info.rmOpp;
             const float maxW = pw * 0.5f - edge - lamps - 20.0f * u;
@@ -3915,6 +4117,7 @@ struct ModeColors { ImU32 back, edge, edge2, tag, tagText; };
 ModeColors MatchModeColors(const netplay::ranked_menu::DialogInfo& info)
 {
     if (info.modeTag.empty()) { return {IM_COL32(26, 8, 60, 246), IM_COL32(200, 105, 255, 255), IM_COL32(120, 60, 200, 155), 0, 0}; }
+    if (info.modeCustom) { return {IM_COL32(26, 8, 60, 246), IM_COL32(200, 105, 255, 255), IM_COL32(120, 60, 200, 155), IM_COL32(150, 70, 200, 255), IM_COL32(255, 255, 255, 255)}; }
     if (info.modeRanked) { return {IM_COL32(44, 18, 34, 248), IM_COL32(255, 196, 64, 255), IM_COL32(190, 120, 40, 160), IM_COL32(255, 196, 64, 255), IM_COL32(52, 24, 8, 255)}; }
     return {IM_COL32(8, 30, 62, 248), IM_COL32(92, 206, 255, 255), IM_COL32(40, 120, 190, 160), IM_COL32(92, 206, 255, 255), IM_COL32(6, 28, 56, 255)};
 }
@@ -3928,6 +4131,797 @@ void DrawModeTag(const netplay::ranked_menu::DialogInfo& info, ImDrawList* dl, I
     dl->AddRectFilled(a, b, c.tag, 5.0f, ImDrawFlags_RoundCornersTop);
     dl->AddText(font, size, ImVec2(cx - w * 0.5f + 0.6f, a.y + padY), c.tagText, info.modeTag.c_str());   // 0.6 ずらして重ねて、太く
     dl->AddText(font, size, ImVec2(cx - w * 0.5f, a.y + padY), c.tagText, info.modeTag.c_str());
+}
+
+// NETPLAY の最初の画面（札の並び）。ゲームの絵の上に、全面で描く。位置は 640x480 の画面の上の値（並びは main_menu_cards.h）。
+void DrawMainCards()
+{
+    MainCardsView v;
+    if (!netplay::hooks::GetMainCards(&v)) { return; }
+    ImFont* font = (g_badgeFont != nullptr) ? g_badgeFont : ImGui::GetFont();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const float bright = (std::max)(0.0f, (std::min)(1.0f, v.brightness));
+    auto col = [&](int r, int g, int b, int a = 255) {
+        return IM_COL32(static_cast<int>(r * bright), static_cast<int>(g * bright), static_cast<int>(b * bright), a);
+    };
+    auto textW = [&](float size, const char* t) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, t).x; };
+    // 幅に収まらない文字は、小さくする。align: 0 左 / 1 中央 / 2 右。y は文字の中心
+    auto text = [&](float x, float y, float size, ImU32 c, const std::string& t, int align = 0, float maxW = 0.0f) {
+        if (t.empty()) { return; }
+        float w = textW(size, t.c_str());
+        if (maxW > 0.0f && w > maxW) { size *= maxW / w; w = maxW; }
+        const float left = align == 0 ? x : (align == 1 ? x - w * 0.5f : x - w);
+        dl->AddText(font, size, ImVec2(left, y - size * 0.5f), c, t.c_str());
+    };
+    struct Ink { ImU32 main, sub, gold; };
+    auto card = [&](float x, float y, float w, float h, bool sel, float cut) {
+        const ImVec2 pts[5] = {{x, y}, {x + w, y}, {x + w, y + h - cut}, {x + w - cut, y + h}, {x, y + h}};
+        dl->AddConvexPolyFilled(pts, 5, sel ? col(226, 233, 246) : col(40, 44, 62, 235));
+        dl->AddPolyline(pts, 5, sel ? col(255, 255, 255) : col(104, 110, 140), ImDrawFlags_Closed, sel ? 2.0f : 1.0f);
+        if (sel) { dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 6.0f, y + h), col(40, 110, 235)); }
+        return sel ? Ink{col(28, 36, 76), col(80, 90, 128), col(146, 104, 16)}
+                   : Ink{col(255, 255, 255), col(160, 172, 202), col(232, 200, 112)};
+    };
+    auto tr = [](const char* s) { return netplay::i18n::Tr(s); };
+
+    // 背景（マルチメニューと同じ紺）
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(640, 480), col(4, 10, 32), col(4, 10, 32), col(18, 44, 112), col(18, 44, 112));
+    dl->AddQuadFilled(ImVec2(352, 0), ImVec2(512, 0), ImVec2(320, 480), ImVec2(160, 480), col(40, 100, 220, 22));
+    if (netplay::main_cards::BackdropOnly(netplay::ranked_menu::ChatScreenOpen())) { return; }
+
+    // 見出しと、自分の名前・段位
+    if (v.japanese)
+    {
+        text(32, 32, 26, col(255, 255, 255), tr("NETPLAY"));
+        text(36 + textW(26, tr("NETPLAY")) + 8, 35, 13, col(150, 165, 200), "NETPLAY");
+    }
+    else { text(32, 32, 26, col(255, 255, 255), "NETPLAY"); }
+    const std::string who = v.name.empty() ? v.rank : (v.rank.empty() ? v.name : v.name + "    " + v.rank);
+    text(618, 33, 15, col(232, 200, 112), who, 2, 360);
+    dl->AddLine(ImVec2(16, 52), ImVec2(624, 52), col(130, 150, 200), 1.0f);
+
+    // 大きな 2 枚
+    for (int i = 0; i < 2; ++i)
+    {
+        const float x = i == 0 ? 24.0f : 324.0f;
+        const Ink ink = card(x, 64, 292, 142, v.selection == i, 22);
+        text(x + 22, 101, 30, ink.main, i == 0 ? "RANKED MATCH" : "FREE MATCH", 0, 256);
+        if (v.japanese) { text(x + 22, 131, 14, ink.sub, tr(i == 0 ? "Ranked match" : "Free match")); }
+        dl->AddLine(ImVec2(x + 20, 152), ImVec2(x + 272, 152), col(130, 140, 170, 180), 1.0f);
+        const bool searching = i == 0 ? v.rankedSearching : v.freeSearching;
+        const std::string& state = i == 0 ? v.rankedState : v.freeState;
+        if (searching)
+        {
+            const char* label = tr("SEARCHING");
+            const float lw = textW(10.5f, label) + 14.0f;
+            dl->AddRectFilled(ImVec2(x + 22, 170), ImVec2(x + 22 + lw, 187), col(40, 110, 235), 8.5f);
+            text(x + 29, 178.5f, 10.5f, col(255, 255, 255), label);
+            text(x + 22 + lw + 12, 179, 20, ink.main, state);
+        }
+        else { text(x + 22, 179, 13, ink.sub, state); }
+    }
+
+    // そのほかの対戦
+    const char* group = tr("OTHER MODES");
+    text(24, 227, 11.5f, col(160, 172, 202), group);
+    dl->AddLine(ImVec2(24 + textW(11.5f, group) + 14, 227), ImVec2(616, 227), col(100, 120, 170), 1.0f);
+    for (int i = 0; i < 2; ++i)
+    {
+        const float x = i == 0 ? 24.0f : 324.0f;
+        const Ink ink = card(x, 240, 292, 76, v.selection == 2 + i, 14);
+        const char* en = i == 0 ? "PLAYER ROOMS" : "LOBBY";
+        if (v.japanese)
+        {
+            text(x + 146, 269, 18, ink.main, en, 1, 270);
+            text(x + 146, 295, 11, ink.sub, tr(i == 0 ? "Player rooms" : "Lobby"), 1, 272);
+        }
+        else { text(x + 146, 278, 20, ink.main, en, 1, 270); }
+    }
+
+    // 対戦記録 / オプション / タイトルへ戻る
+    const std::string options = v.optionsBadge.empty() ? std::string(tr("OPTIONS")) : std::string(tr("OPTIONS")) + " " + v.optionsBadge;
+    const std::string low[3] = {tr("BATTLE LOG"), options, tr("RETURN TO TITLE")};
+    for (int i = 0; i < 3; ++i)
+    {
+        const float x = 24.0f + i * 200.0f;
+        const Ink ink = card(x, 350, 192, 44, v.selection == 4 + i, 10);
+        if (i == 2)
+        {
+            const float w = (std::min)(textW(14, low[i].c_str()), 150.0f);
+            const float tx = x + 96 + 8;
+            dl->AddTriangleFilled(ImVec2(tx - w * 0.5f - 16, 372), ImVec2(tx - w * 0.5f - 7, 367), ImVec2(tx - w * 0.5f - 7, 377), ink.main);
+            text(tx, 372, 14, ink.main, low[i], 1, 150);
+        }
+        else { text(x + 96, 372, 14, ink.main, low[i], 1, 172); }
+    }
+
+    // 探している間の一言、下の説明、操作の案内
+    text(320, 408, 11.5f, col(232, 200, 112), v.searchNote, 1, 590);
+    dl->AddRectFilled(ImVec2(16, 420), ImVec2(624, 462), col(8, 14, 42, 240));
+    dl->AddRect(ImVec2(16, 420), ImVec2(624, 462), col(104, 120, 170));
+    const size_t br = v.description.find('\n');
+    if (br == std::string::npos) { text(28, 441, 13, col(225, 232, 248), v.description, 0, 584); }
+    else
+    {
+        text(28, 433, 13, col(225, 232, 248), v.description.substr(0, br), 0, 584);
+        text(28, 450, 13, col(225, 232, 248), v.description.substr(br + 1), 0, 584);
+    }
+    text(624, 471, 10.5f, col(140, 155, 195), tr("Arrows: choose    Confirm: open    Esc / Cancel: title"), 2, 600);
+}
+
+// NETPLAY のロビーと窓の重ね描き。形は DrawMainCards と同じ（紺の地、右下を切った札、選択中は白地 + 左に青い帯）。
+struct NetplayCanvas
+{
+    ImFont* font;
+    ImDrawList* dl;
+    float bright;
+
+    explicit NetplayCanvas(float brightness)
+        : font(g_badgeFont != nullptr ? g_badgeFont : ImGui::GetFont()), dl(ImGui::GetBackgroundDrawList()),
+          bright((std::max)(0.0f, (std::min)(1.0f, brightness))) {}
+
+    ImU32 col(int r, int g, int b, int a = 255) const
+    {
+        return IM_COL32(static_cast<int>(r * bright), static_cast<int>(g * bright), static_cast<int>(b * bright), a);
+    }
+    float width(float size, const std::string& t) const { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, t.c_str()).x; }
+    // align: 0 左 / 1 中央 / 2 右。y は文字の中心。maxW に収まらなければ、小さくする
+    void text(float x, float y, float size, ImU32 c, const std::string& t, int align = 0, float maxW = 0.0f) const
+    {
+        if (t.empty()) { return; }
+        float w = width(size, t);
+        if (maxW > 0.0f && w > maxW) { size *= maxW / w; w = maxW; }
+        const float left = align == 0 ? x : (align == 1 ? x - w * 0.5f : x - w);
+        dl->AddText(font, size, ImVec2(left, y - size * 0.5f), c, t.c_str());
+    }
+    void card(float x, float y, float w, float h, bool sel, float cut) const
+    {
+        const ImVec2 pts[5] = {{x, y}, {x + w, y}, {x + w, y + h - cut}, {x + w - cut, y + h}, {x, y + h}};
+        dl->AddConvexPolyFilled(pts, 5, sel ? col(226, 233, 246) : col(40, 44, 62, 245));
+        dl->AddPolyline(pts, 5, sel ? col(255, 255, 255) : col(104, 110, 140), ImDrawFlags_Closed, sel ? 2.0f : 1.0f);
+        if (sel) { dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 6.0f, y + h), col(40, 110, 235)); }
+    }
+    ImU32 ink(bool sel) const { return sel ? col(28, 36, 76) : col(255, 255, 255); }
+    ImU32 sub(bool sel) const { return sel ? col(80, 90, 128) : col(160, 172, 202); }
+    void chip(float x, float y, const std::string& t, ImU32 fill) const
+    {
+        dl->AddRectFilled(ImVec2(x, y - 8), ImVec2(x + width(10.5f, t) + 14, y + 9), fill, 8.5f);
+        text(x + 7, y + 0.5f, 10.5f, col(255, 255, 255), t);
+    }
+};
+
+void DrawLobby()
+{
+    netplay::hooks::LobbyView v;
+    if (!netplay::hooks::GetLobbyView(&v)) { return; }
+    namespace ll = netplay::lobby_list;
+    NetplayCanvas c(v.brightness);
+    ImDrawList* dl = c.dl;
+    auto tr = [](const char* s) { return std::string(netplay::i18n::Tr(s)); };
+    auto format = [](const std::string& f, const std::string& a) {
+        char buf[192] = {};
+        std::snprintf(buf, sizeof(buf), f.c_str(), a.c_str());
+        return std::string(buf);
+    };
+
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(640, 480), c.col(4, 10, 32), c.col(4, 10, 32), c.col(18, 44, 112), c.col(18, 44, 112));
+    dl->AddQuadFilled(ImVec2(352, 0), ImVec2(512, 0), ImVec2(320, 480), ImVec2(160, 480), c.col(40, 100, 220, 22));
+    if (netplay::main_cards::BackdropOnly(netplay::ranked_menu::ChatScreenOpen())) { return; }
+
+    const std::string sub = v.playerRoom ? "PLAYER ROOM" : (v.japanese ? "LOBBY" : "");
+    c.text(32, 32, 26, c.col(255, 255, 255), v.title, 0, 260);
+    c.text(32 + (std::min)(c.width(26, v.title), 260.0f) + 12, 35, 13, c.col(150, 165, 200), sub);
+    std::string right = format(tr("%s here"), std::to_string(v.people));
+    if (!v.roomCode.empty()) { right += "    " + tr("Room Code: ") + v.roomCode; }
+    c.text(618, 33, 13, c.col(232, 200, 112), right, 2, 260);
+    dl->AddLine(ImVec2(16, 52), ImVec2(624, 52), c.col(130, 150, 200), 1.0f);
+
+    // 左: 一覧（申し込み / 待っている人 / 対戦中）
+    const int count = ll::Count(v.entries);
+    const int first = v.selection.offset;
+    const int last = (std::min)(count, first + ll::kVisible);
+    const int selected = ll::Target(v.selection, v.entries);
+    float y = 58.0f;
+    if (first > 0) { c.text(208, 61, 9.5f, c.col(160, 172, 202), format(tr("^ %s more"), std::to_string(first)), 1); y = 68.0f; }
+    for (int i = first; i < last; ++i)
+    {
+        const ll::Entry& e = v.entries[i];
+        const ll::Section section = ll::SectionOf(e);
+        if (ll::HasHeader(v.entries, i, first))
+        {
+            const std::string title = tr(section == ll::Section::Challenge ? "Challenges" : section == ll::Section::Waiting ? "Waiting players" : "In a match");
+            const ImU32 color = section == ll::Section::Challenge ? c.col(255, 110, 120) : c.col(160, 172, 202);
+            c.text(24, y + 8, 11, color, title);
+            dl->AddLine(ImVec2(24 + c.width(11, title) + 10, y + 8), ImVec2(392, y + 8), c.col(100, 120, 170), 1.0f);
+            y += 16.0f;
+        }
+        const bool sel = i == selected;
+        c.card(24, y, 368, 37, sel, 9);
+        const auto trim = [&](const std::string& s, float size, float maxW) {
+            // 英語の表示では、字形に「…」が無いので、点 3 つにする
+            return ll::Trim(s, maxW, [&](const std::string& t) { return c.width(size, t); }, v.japanese ? "\xE2\x80\xA6" : "...");
+        };
+        if (section == ll::Section::Playing && !v.pairs[i].second.empty())
+        {
+            c.text(40, y + 19, 13, c.ink(sel), trim(v.pairs[i].first, 13, 146));
+            c.text(206, y + 19, 11, c.sub(sel), "vs", 1);
+            c.text(226, y + 19, 13, c.ink(sel), trim(v.pairs[i].second, 13, 146));
+        }
+        else
+        {
+            const std::string name = section == ll::Section::Playing ? v.pairs[i].first : e.name;
+            c.text(40, y + 19, 15, c.ink(sel), trim(name, 15, 270));
+            if (e.isChallenge) { c.chip(370.0f - c.width(10.5f, tr("Challenge!")), y + 18, tr("Challenge!"), c.col(226, 54, 68)); }
+            else if (e.isSelf) { c.text(380, y + 19, 10.5f, c.sub(sel), tr("You"), 2); }
+        }
+        y += 40.0f;
+    }
+    if (count > last) { c.text(208, (std::min)(y + 6.0f, 404.0f), 9.5f, c.col(160, 172, 202), format(tr("v %s more"), std::to_string(count - last)), 1); }
+    if (!v.status.empty()) { c.text(208, 190, 14, c.col(160, 172, 202), v.status, 1, 360); }
+    else if (count == 0 || (count == 1 && v.entries[0].isSelf))
+    {
+        c.text(208, 190, 16, c.col(160, 172, 202), tr("Nobody else is here yet"), 1, 360);
+        c.text(208, 216, 12, c.col(160, 172, 202), tr("Press D to keep this room open while you play"), 1, 360);
+    }
+
+    // 右: 選んでいる相手（長い名前は、折り返して全部出す）
+    dl->AddRectFilled(ImVec2(404, 58), ImVec2(624, 398), c.col(14, 24, 62, 235));
+    dl->AddRect(ImVec2(404, 58), ImVec2(624, 398), c.col(90, 110, 170));
+    if (selected >= 0)
+    {
+        const ll::Entry& e = v.entries[selected];
+        const ll::Action action = ll::ActionFor(e);
+        const bool playing = ll::SectionOf(e) == ll::Section::Playing;
+        const std::string state = tr(e.isChallenge ? "Wants to play you" : playing ? "In a match" : e.isSelf ? "You" : "Waiting");
+        c.chip(416, 76, state, e.isChallenge ? c.col(226, 54, 68) : playing ? c.col(150, 110, 40)
+                             : e.isSelf ? c.col(110, 120, 150) : c.col(60, 140, 100));
+        std::vector<std::pair<std::string, bool>> names;   // {行, 「vs」の行}
+        const auto add = [&](const std::string& s) {
+            for (const std::string& l : ll::Wrap(s, 194.0f, [&](const std::string& t) { return c.width(17, t); })) { names.push_back({l, false}); }
+        };
+        if (playing && !v.pairs[selected].second.empty()) { add(v.pairs[selected].first); names.push_back({"vs", true}); add(v.pairs[selected].second); }
+        else { add(playing ? v.pairs[selected].first : e.name); }
+        const float step = names.size() > 6 ? 130.0f / names.size() : 24.0f;
+        float ny = 108.0f;
+        for (const auto& n : names)
+        {
+            c.text(416, ny, step < 20.0f ? step - 2.0f : 17.0f, n.second ? c.col(160, 172, 202) : c.col(255, 255, 255), n.first, 0, 196);
+            ny += step;
+        }
+        if (action != ll::Action::Self)
+        {
+            c.card(416, 250, 196, 48, true, 10);
+            c.text(517, 274, 13, c.ink(true), tr(action == ll::Action::Accept ? "Confirm: accept the challenge"
+                : action == ll::Action::Spectate ? "Confirm: spectate" : "Confirm: send a challenge"), 1, 176);
+        }
+    }
+    c.text(416, 330, 11, c.col(160, 172, 202), tr("D: keep the room open"), 0, 198);
+    if (!v.chatKey.empty() && v.chatKey != "None") { c.text(416, 350, 11, c.col(160, 172, 202), format(tr("%s: chat"), v.chatKey), 0, 198); }
+    c.text(416, 370, 11, c.col(160, 172, 202), tr("Cancel: back"), 0, 198);
+
+    // 「戻る」も選べる（一覧の下）
+    c.card(520, 402, 104, 16, v.selection.back, 5);
+    c.text(575, 410, 10.5f, c.ink(v.selection.back), tr("Back"), 1, 90);
+
+    // 下の説明・状態の知らせ
+    dl->AddRectFilled(ImVec2(16, 420), ImVec2(624, 462), c.col(8, 14, 42, 240));
+    dl->AddRect(ImVec2(16, 420), ImVec2(624, 462), c.col(104, 120, 170));
+    std::vector<std::string> lines;
+    for (size_t at = 0; at <= v.description.size();)
+    {
+        const size_t br = v.description.find('\n', at);
+        lines.push_back(v.description.substr(at, br == std::string::npos ? std::string::npos : br - at));
+        if (br == std::string::npos) { break; }
+        at = br + 1;
+    }
+    const float step = lines.size() > 2 ? 40.0f / lines.size() : 17.0f;
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        c.text(28, 441.0f + (static_cast<float>(i) - (lines.size() - 1) * 0.5f) * step, lines.size() > 2 ? 11.0f : 13.0f,
+               c.col(225, 232, 248), lines[i], 0, 584);
+    }
+    c.text(624, 471, 10.5f, c.col(140, 155, 195), tr("Up/Down: choose    Confirm: challenge / accept / spectate    Esc / Cancel: back"), 2, 600);
+}
+
+void DrawRooms()
+{
+    netplay::hooks::RoomsView v;
+    if (!netplay::hooks::GetRoomsView(&v)) { return; }
+    namespace rl = netplay::rooms_list;
+    NetplayCanvas c(v.brightness);
+    ImDrawList* dl = c.dl;
+    auto tr = [](const char* s) { return std::string(netplay::i18n::Tr(s)); };
+    auto format = [](const std::string& f, int n) {
+        char buf[96] = {};
+        std::snprintf(buf, sizeof(buf), f.c_str(), n);
+        return std::string(buf);
+    };
+    // 「\n」で分けて、下へ並べる
+    auto lines = [&](float x, float y, float size, float step, ImU32 color, const std::string& t, float maxW) {
+        for (size_t at = 0; at <= t.size();)
+        {
+            const size_t br = t.find('\n', at);
+            c.text(x, y, size, color, t.substr(at, br == std::string::npos ? std::string::npos : br - at), 0, maxW);
+            if (br == std::string::npos) { break; }
+            at = br + 1;
+            y += step;
+        }
+    };
+    auto section = [&](float y, const std::string& t) {
+        c.text(28, y, 11, c.col(160, 172, 202), t, 0, 300);
+        dl->AddLine(ImVec2(28 + (std::min)(c.width(11, t), 300.0f) + 10, y), ImVec2(392, y), c.col(100, 120, 170), 1.0f);
+    };
+
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(640, 480), c.col(4, 10, 32), c.col(4, 10, 32), c.col(18, 44, 112), c.col(18, 44, 112));
+    dl->AddQuadFilled(ImVec2(352, 0), ImVec2(512, 0), ImVec2(320, 480), ImVec2(160, 480), c.col(40, 100, 220, 22));
+    if (netplay::main_cards::BackdropOnly(netplay::ranked_menu::ChatScreenOpen())) { return; }
+
+    const auto& rooms = v.rooms.rooms;
+    const rl::Selection& sel = v.rooms.selection;
+    const int count = static_cast<int>(rooms.size());
+    const std::string title = tr("PLAYER ROOMS");
+    c.text(32, 32, 26, c.col(255, 255, 255), title, 0, 300);
+    if (v.japanese) { c.text(32 + (std::min)(c.width(26, title), 300.0f) + 12, 35, 13, c.col(150, 165, 200), "PLAYER ROOMS"); }
+    c.text(618, 33, 13, c.col(232, 200, 112), format(tr("Public rooms: %d"), count), 2, 200);
+    dl->AddLine(ImVec2(16, 52), ImVec2(624, 52), c.col(130, 150, 200), 1.0f);
+
+    // 左の上: 公開部屋
+    section(66, tr("Public rooms"));
+    const int first = sel.offset;
+    const int last = (std::min)(count, first + rl::kVisible);
+    if (first > 0) { c.text(392, 66, 9.5f, c.col(160, 172, 202), format(tr("^ %d more"), first), 2); }
+    for (int i = first; i < last; ++i)
+    {
+        const bool on = sel.item == rl::Item::Room && !sel.lost && rooms[static_cast<size_t>(i)].roomCode == sel.code;
+        const float y = 76.0f + (i - first) * 36.0f;
+        c.card(24, y, 368, 33, on, 9);
+        c.text(40, y + 17, 15, c.ink(on), "ID " + rooms[static_cast<size_t>(i)].roomCode, 0, 270);
+        const int players = rooms[static_cast<size_t>(i)].playerCount;
+        c.text(380, y + 17, 13, on ? c.ink(true) : c.col(232, 200, 112), format(tr(players == 1 ? "%d player" : "%d players"), players), 2);
+    }
+    if (count > last) { c.text(208, 262, 9.5f, c.col(160, 172, 202), format(tr("v %d more"), count - last), 1); }
+    if (count == 0)
+    {
+        c.text(208, 150, 15, c.col(160, 172, 202), tr(v.rooms.refreshing ? "Loading public room list..." : "No public rooms right now"), 1, 360);
+        if (!v.rooms.refreshing) { c.text(208, 176, 11.5f, c.col(160, 172, 202), tr("Create a room, or join one by its code"), 1, 360); }
+    }
+
+    // 左の下: 作る・コード・更新
+    section(280, tr("Create or join by code"));
+    const std::string rows[3] = {tr("Create Room"), tr("Join by room code"), tr("Refresh Rooms")};
+    for (int i = 0; i < 3; ++i)
+    {
+        const bool on = sel.item == static_cast<rl::Item>(i + 1);
+        const float y = 290.0f + i * 36.0f;
+        c.card(24, y, 368, 33, on, 9);
+        c.text(40, y + 17, 14, c.ink(on), rows[i], 0, 330);
+    }
+
+    // 右: 選んでいるもの
+    dl->AddRectFilled(ImVec2(404, 58), ImVec2(624, 398), c.col(14, 24, 62, 235));
+    dl->AddRect(ImVec2(404, 58), ImVec2(624, 398), c.col(90, 110, 170));
+    const ImU32 white = c.col(255, 255, 255), dim = c.col(160, 172, 202);
+    std::string heading, button;
+    if (sel.item == rl::Item::Room)
+    {
+        const bool found = !sel.lost && !sel.code.empty() && sel.index < count && rooms[static_cast<size_t>(sel.index)].roomCode == sel.code;
+        if (found)
+        {
+            heading = "ID " + sel.code;
+            const int players = rooms[static_cast<size_t>(sel.index)].playerCount;
+            c.text(416, 108, 14, white, format(tr(players == 1 ? "%d player" : "%d players"), players));
+            button = tr("Confirm: join");
+        }
+    }
+    else if (sel.item == rl::Item::Create)
+    {
+        heading = tr("Create Room");
+        c.text(416, 110, 11, dim, tr("Visibility"));
+        c.text(416, 136, 17, white, std::string("<  ") + tr(v.rooms.createPublic ? "Public" : "Private") + "  >", 0, 196);
+        lines(416, 166, 11, 16, dim, tr(v.rooms.createPublic ? "Public rooms appear in the list."
+                                                           : "Private rooms are not listed.\nShare the code to invite."), 196);
+        button = tr("Confirm: create");
+    }
+    else if (sel.item == rl::Item::Code)
+    {
+        heading = tr("Join by room code");
+        button = tr("Confirm: enter code");
+    }
+    else if (sel.item == rl::Item::Refresh)
+    {
+        heading = tr("Refresh Rooms");
+        button = tr("Confirm: refresh");
+    }
+    c.text(416, 80, 17, white, heading, 0, 196);
+    if (!button.empty())
+    {
+        c.card(416, 250, 196, 48, true, 10);
+        c.text(517, 274, 13, c.ink(true), button, 1, 176);
+    }
+    const bool back = sel.item == rl::Item::Back;
+    c.card(520, 374, 92, 18, back, 5);
+    c.text(566, 383, 10.5f, c.ink(back), tr("Back"), 1, 80);
+
+    // 下の説明・状態の知らせ
+    dl->AddRectFilled(ImVec2(16, 420), ImVec2(624, 462), c.col(8, 14, 42, 240));
+    dl->AddRect(ImVec2(16, 420), ImVec2(624, 462), c.col(104, 120, 170));
+    const bool two = v.description.find('\n') != std::string::npos;
+    lines(28, two ? 433.0f : 441.0f, 13, 17, c.col(225, 232, 248), v.description, 584);
+    c.text(624, 471, 10.5f, c.col(140, 155, 195), tr("Up/Down: choose    Left/Right: visibility    Confirm: join / create    Esc / Cancel: back"), 2, 600);
+
+    // コードの入力の小窓
+    if (v.rooms.editingCode)
+    {
+        dl->AddRectFilled(ImVec2(0, 0), ImVec2(640, 480), c.col(0, 0, 0, 150));
+        const ImVec2 pts[5] = {{150, 166}, {490, 166}, {490, 296}, {472, 314}, {150, 314}};
+        dl->AddConvexPolyFilled(pts, 5, c.col(12, 22, 58, 252));
+        dl->AddPolyline(pts, 5, c.col(140, 160, 215), ImDrawFlags_Closed, 1.5f);
+        dl->AddRectFilled(ImVec2(150, 166), ImVec2(156, 314), c.col(40, 110, 235));
+        c.text(320, 190, 17, white, tr("Join by room code"), 1, 310);
+        dl->AddRectFilled(ImVec2(196, 214), ImVec2(444, 248), c.col(6, 10, 30));
+        dl->AddRect(ImVec2(196, 214), ImVec2(444, 248), white);
+        const bool empty = v.rooms.codeText.empty() || v.rooms.codeText == "_";
+        c.text(320, 231, 17, empty ? dim : white, empty ? tr("<enter code>") : v.rooms.codeText, 1, 236);
+        c.text(320, 268, 11.5f, c.col(255, 120, 120), v.rooms.codeError.empty() ? std::string() : tr(v.rooms.codeError.c_str()), 1, 310);
+        c.text(320, 292, 10.5f, dim, tr("Enter: join    Esc: close"), 1, 310);
+    }
+}
+
+void DrawOptions()
+{
+    netplay::hooks::OptionsView v;
+    if (!netplay::hooks::GetOptionsView(&v)) { return; }
+    namespace oc = netplay::options_cursor;
+    NetplayCanvas c(v.brightness);
+    ImDrawList* dl = c.dl;
+    auto tr = [](const char* s) { return std::string(netplay::i18n::Tr(s)); };
+    const ImU32 white = c.col(255, 255, 255), dim = c.col(160, 172, 202), gold = c.col(232, 200, 112);
+
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(640, 480), c.col(4, 10, 32), c.col(4, 10, 32), c.col(18, 44, 112), c.col(18, 44, 112));
+    dl->AddQuadFilled(ImVec2(352, 0), ImVec2(512, 0), ImVec2(320, 480), ImVec2(160, 480), c.col(40, 100, 220, 22));
+    if (netplay::main_cards::BackdropOnly(netplay::ranked_menu::ChatScreenOpen())) { return; }
+
+    const auto& o = v.options;
+    const std::string title = tr("OPTIONS");
+    c.text(32, 32, 26, white, title, 0, 300);
+    if (v.japanese) { c.text(32 + (std::min)(c.width(26, title), 300.0f) + 12, 35, 13, c.col(150, 165, 200), "OPTIONS"); }
+    dl->AddLine(ImVec2(16, 52), ImVec2(624, 52), c.col(130, 150, 200), 1.0f);
+
+    // 上の段: タブと「戻る」。選んでいるページのタブは、下の一覧にいる間も印を残す
+    const float tabW = o.tabs.empty() ? 112.0f : 480.0f / static_cast<float>(o.tabs.size());
+    for (size_t i = 0; i < o.tabs.size(); ++i)
+    {
+        const float x = 24.0f + static_cast<float>(i) * tabW;
+        const bool current = static_cast<int>(i) == o.cursor.tab;
+        const bool on = current && o.cursor.zone == oc::Zone::Tab;
+        c.card(x, 60, tabW - 6, 30, on, 8);
+        if (current && !on) { dl->AddRectFilled(ImVec2(x, 87), ImVec2(x + tabW - 14, 90), c.col(40, 110, 235)); }
+        c.text(x + (tabW - 6) * 0.5f, 75, 13, on ? c.ink(true) : current ? white : dim, o.tabs[i], 1, tabW - 16);
+    }
+    const bool back = o.cursor.zone == oc::Zone::Back;
+    c.card(516, 60, 100, 30, back, 8);
+    c.text(566, 75, 12.5f, c.ink(back), tr("Back"), 1, 84);
+
+    // 一覧
+    float y = 100.0f;
+    for (size_t i = 0; i < o.rows.size(); ++i)
+    {
+        const auto& row = o.rows[i];
+        if (row.header && i + 1 == o.rows.size()) { break; }   // 中身が画面の外の見出しは、出さない
+        if (row.header)
+        {
+            c.text(28, y + 13, 11, dim, row.label, 0, 300);
+            dl->AddLine(ImVec2(28 + (std::min)(c.width(11, row.label), 300.0f) + 10, y + 13), ImVec2(612, y + 13), c.col(100, 120, 170), 1.0f);
+            y += 23.0f;
+            continue;
+        }
+        const bool on = o.cursor.zone == oc::Zone::Row && static_cast<int>(i) + o.cursor.offset == o.cursor.row;
+        c.card(24, y, 592, 29, on, 8);
+        c.text(40, y + 15, 14, c.ink(on), row.label, 0, 300);
+        c.text(600, y + 15, 14, on ? c.ink(true) : gold, row.value, 2, 250);
+        y += 33.0f;
+    }
+    if (o.cursor.offset > 0) { dl->AddTriangleFilled(ImVec2(602, 99), ImVec2(607, 92), ImVec2(612, 99), dim); }
+    if (o.more) { dl->AddTriangleFilled(ImVec2(315, 405), ImVec2(325, 405), ImVec2(320, 412), dim); }
+
+    // 下の説明（長い文は、折り返す）
+    dl->AddRectFilled(ImVec2(16, 416), ImVec2(624, 462), c.col(8, 14, 42, 240));
+    dl->AddRect(ImVec2(16, 416), ImVec2(624, 462), c.col(104, 120, 170));
+    std::vector<std::string> lines;
+    for (size_t at = 0; at <= v.description.size();)
+    {
+        const size_t br = v.description.find('\n', at);
+        const std::string part = v.description.substr(at, br == std::string::npos ? std::string::npos : br - at);
+        for (const std::string& l : netplay::lobby_list::Wrap(part, 584.0f, [&](const std::string& t) { return c.width(12.5f, t); })) { lines.push_back(l); }
+        if (br == std::string::npos) { break; }
+        at = br + 1;
+    }
+    const float step = lines.size() > 3 ? 44.0f / lines.size() : 14.5f;
+    const float size = lines.size() > 3 ? 10.0f : 12.5f;
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        c.text(28, 439.0f + (static_cast<float>(i) - (lines.size() - 1) * 0.5f) * step, size, c.col(225, 232, 248), lines[i], 0, 584);
+    }
+    c.text(624, 471, 10.5f, c.col(140, 155, 195), tr("Up/Down: choose    Left/Right: change value / tab    Confirm: edit    Esc / Cancel: back"), 2, 600);
+
+    // 小窓
+    if (o.modalTitle.empty()) { return; }
+    dl->AddRectFilled(ImVec2(0, 0), ImVec2(640, 480), c.col(0, 0, 0, 160));
+    const float w = 448.0f;
+    const float h = 62.0f + o.modalLines.size() * 24.0f + o.modalChoices.size() * 34.0f + (o.modalError.empty() ? 10.0f : 30.0f);
+    const float x = (640.0f - w) * 0.5f, top = (480.0f - h) * 0.5f;
+    const ImVec2 pts[5] = {{x, top}, {x + w, top}, {x + w, top + h - 18}, {x + w - 18, top + h}, {x, top + h}};
+    dl->AddConvexPolyFilled(pts, 5, c.col(12, 22, 58, 252));
+    dl->AddPolyline(pts, 5, c.col(140, 160, 215), ImDrawFlags_Closed, 1.5f);
+    dl->AddRectFilled(ImVec2(x, top), ImVec2(x + 6.0f, top + h), c.col(40, 110, 235));
+    c.text(320, top + 26, 18, white, o.modalTitle, 1, w - 40);
+    float my = top + 62.0f;
+    for (const std::string& line : o.modalLines)
+    {
+        c.text(320, my, 13, c.col(215, 224, 245), line, 1, w - 32);
+        my += 24.0f;
+    }
+    for (size_t i = 0; i < o.modalChoices.size(); ++i)
+    {
+        const bool on = static_cast<int>(i) == o.modalSelected;
+        c.card(220, my - 6, 200, 28, on, 7);
+        c.text(320, my + 8, 14, c.ink(on), o.modalChoices[i], 1, 180);
+        my += 34.0f;
+    }
+    c.text(320, my + 6, 12, c.col(255, 120, 120), o.modalError, 1, w - 32);
+}
+
+void DrawBattleLog()
+{
+    netplay::hooks::LogView v;
+    if (!netplay::hooks::GetLogView(&v)) { return; }
+    NetplayCanvas c(v.brightness);
+    ImDrawList* dl = c.dl;
+    auto tr = [](const char* s) { return std::string(netplay::i18n::Tr(s)); };
+    const ImU32 white = c.col(255, 255, 255), dim = c.col(160, 172, 202), gold = c.col(232, 200, 112);
+    const ImU32 line = c.col(100, 120, 170);
+
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(640, 480), c.col(4, 10, 32), c.col(4, 10, 32), c.col(18, 44, 112), c.col(18, 44, 112));
+    dl->AddQuadFilled(ImVec2(352, 0), ImVec2(512, 0), ImVec2(320, 480), ImVec2(160, 480), c.col(40, 100, 220, 22));
+    if (netplay::main_cards::BackdropOnly(netplay::ranked_menu::ChatScreenOpen())) { return; }
+
+    const auto& o = v.log;
+    static const char* const kSub[] = {"BATTLE LOG", "SET BROWSER", "SEARCH", "SET DETAILS"};
+    const std::string title = tr("BATTLE LOG");
+    c.text(32, 32, 26, white, title, 0, 220);
+    if (v.japanese) { c.text(32 + (std::min)(c.width(26, title), 220.0f) + 12, 35, 13, c.col(150, 165, 200), kSub[o.view]); }
+    c.text(624, 35, 13, gold, o.headerRight, 2, 300);
+    dl->AddLine(ImVec2(16, 52), ImVec2(624, 52), c.col(130, 150, 200), 1.0f);
+
+    auto section = [&](float x, float y, float right, const std::string& label) {
+        c.text(x, y, 11, dim, label, 0, right - x - 20);
+        const float from = x + (std::min)(c.width(11, label), right - x - 20) + 10;
+        if (from < right) { dl->AddLine(ImVec2(from, y), ImVec2(right, y), line, 1.0f); }
+    };
+    auto badge = [&](float x, float cy, int outcome) {
+        if (outcome == 0) { return; }
+        dl->AddRectFilled(ImVec2(x, cy - 8), ImVec2(x + 34, cy + 8), outcome == 1 ? c.col(40, 110, 235) : c.col(225, 55, 70), 8.0f);
+        c.text(x + 17, cy, 10.5f, white, tr(outcome == 1 ? "Win" : "Loss"), 1, 30);
+    };
+    // 左右の三角（字形を持たないフォントがあるので、描く）
+    auto arrow = [&](float x, float cy, float dir) {
+        dl->AddTriangleFilled(ImVec2(x - 4 * dir, cy - 6), ImVec2(x + 5 * dir, cy), ImVec2(x - 4 * dir, cy + 6), gold);
+    };
+    auto button = [&](float x, float y, float w, float h, bool on, float size, const std::string& label) {
+        c.card(x, y, w, h, on, 8);
+        c.text(x + w * 0.5f, y + h * 0.5f, size, c.ink(on), label, 1, w - 16);
+    };
+    auto panel = [&](float x, float y, float right, float bottom) {
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(right, bottom), c.col(8, 14, 42, 210));
+        dl->AddRect(ImVec2(x, y), ImVec2(right, bottom), c.col(104, 120, 170));
+    };
+
+    if (o.view == 0)
+    {
+        section(28, 70, 404, o.section);
+        float y = 84.0f;
+        for (const auto& s : o.stats)
+        {
+            c.text(34, y + 15, 13, dim, s.first, 0, 160);
+            c.text(398, y + 15, 15, white, s.second, 2, 205);
+            dl->AddLine(ImVec2(28, y + 31), ImVec2(404, y + 31), c.col(100, 120, 170, 110), 1.0f);
+            y += 34.0f;
+        }
+        c.text(34, 376, 12.5f, c.col(215, 224, 245), o.recent, 0, 370);
+        panel(420, 70, 624, 406);
+        for (size_t i = 0; i < o.buttons.size(); ++i)
+        {
+            button(432, 84.0f + i * 56.0f, 180, 46, o.selected == static_cast<int>(i), 13.5f, o.buttons[i]);
+        }
+        button(508, 376, 104, 22, o.selected == 4, 11.5f, tr("Back"));
+    }
+    else if (o.view == 1)
+    {
+        // 上: 今の条件（選んで決定すると、条件を変える）
+        const std::string condition = tr("Condition") + ": " + o.condition + "      " + tr("Change");
+        const bool onFilters = o.selected == netplay::menu::kBattleLogVisibleSessionRows + 2;
+        const float chipW = (std::min)(c.width(11.5f, condition) + 36.0f, 388.0f);
+        button(24, 59, chipW, 22, onFilters, 11.5f, condition);
+        for (size_t i = 0; i < o.sets.size(); ++i)
+        {
+            const auto& r = o.sets[i];
+            const float y = 90.0f + i * 50.0f;
+            const bool on = o.selected == static_cast<int>(i);
+            c.card(24, y, 388, 45, on, 9);
+            c.text(40, y + 13, 10.5f, on ? c.ink(true) : dim, r.when, 0, 200);
+            c.text(40, y + 31, 13.5f, c.ink(on), r.name, 0, 232);
+            badge(284, y + 23, r.outcome);
+            c.text(400, y + 23, 17, c.ink(on), r.score, 2, 72);
+        }
+        if (o.sets.empty()) { c.text(218, 225, 13, dim, o.empty, 1, 360); }
+        if (o.hasPrev) { arrow(12, 232, -1); }
+        if (o.hasNext) { arrow(420, 232, 1); }
+
+        panel(428, 70, 624, 406);
+        if (o.preview >= 0)
+        {
+            c.text(440, 90, 15, white, o.previewTitle, 0, 172);
+            c.text(440, 110, 10.5f, dim, o.previewMeta, 0, 172);
+            c.text(440, 143, 30, gold, o.previewScore, 0, 172);
+            const size_t shown = (std::min)(o.previewGames.size(), static_cast<size_t>(7));
+            for (size_t i = 0; i < shown; ++i)
+            {
+                const auto& g = o.previewGames[i];
+                const float y = 182.0f + i * 25.0f;
+                c.text(440, y, 10.5f, dim, g.label);
+                c.text(466, y, 11.5f, white, g.left + " vs " + g.right, 0, 126);
+                // ○ / ×
+                if (g.outcome == 1) { dl->AddCircle(ImVec2(606, y), 5.0f, c.col(120, 180, 255), 16, 1.5f); }
+                else if (g.outcome == 2)
+                {
+                    dl->AddLine(ImVec2(601, y - 5), ImVec2(611, y + 5), gold, 1.5f);
+                    dl->AddLine(ImVec2(611, y - 5), ImVec2(601, y + 5), gold, 1.5f);
+                }
+            }
+            if (shown < o.previewGames.size()) { c.text(440, 182.0f + shown * 25.0f, 11, dim, "\xE2\x80\xA6"); }
+        }
+        button(508, 376, 104, 22, o.selected == netplay::menu::kBattleLogVisibleSessionRows + 3, 11.5f, tr("Back"));
+    }
+    else if (o.view == 2)
+    {
+        float y = 62.0f;
+        for (size_t i = 0; i < o.fields.size(); ++i)
+        {
+            const bool on = o.selected == static_cast<int>(i);
+            c.card(24, y, 592, 32, on, 8);
+            c.text(40, y + 16, 13.5f, c.ink(on), o.fields[i].first, 0, 250);
+            c.text(600, y + 16, 13.5f, on ? c.ink(true) : gold, o.fields[i].second, 2, 300);
+            y += 37.0f;
+        }
+        for (size_t i = 0; i < o.buttons.size(); ++i)
+        {
+            button(104.0f + i * 222.0f, 334, 210, 34, o.selected == 7 + static_cast<int>(i), 13.5f, o.buttons[i]);
+        }
+        button(512, 378, 104, 24, o.selected == 9, 11.5f, tr("Back"));
+    }
+    else
+    {
+        c.text(128, 76, 15, white, o.leftName, 1, 200);
+        c.text(512, 76, 15, white, o.rightName, 1, 200);
+        c.text(320, 76, 30, gold, o.score, 1, 130);
+        c.text(320, 103, 11, dim, o.meta, 1, 580);
+        section(28, 123, 612, tr("Games"));
+        for (size_t i = 0; i < o.games.size(); ++i)
+        {
+            const auto& g = o.games[i];
+            const float y = 133.0f + i * 35.0f;
+            const bool on = o.selected == static_cast<int>(i);
+            c.card(24, y, 592, 31, on, 8);
+            c.text(40, y + 16, 11, on ? c.ink(true) : dim, g.label);
+            c.text(84, y + 16, 13.5f, c.ink(on), g.left, 0, 180);
+            c.text(320, y + 16, 15, c.ink(on), g.rounds, 1, 80);
+            c.text(372, y + 16, 13.5f, c.ink(on), g.right, 0, 110);
+            c.text(528, y + 16, 11, on ? c.ink(true) : dim, g.duration, 2, 50);
+            badge(548, y + 16, g.outcome);
+        }
+        if (o.games.empty()) { c.text(320, 180, 13, dim, o.empty, 1, 560); }
+        if (o.hasPrev) { arrow(12, 250, -1); }
+        if (o.hasNext) { arrow(628, 250, 1); }
+        button(512, 384, 104, 24, o.selected == netplay::menu::kBattleLogVisibleGameRows + 2, 11.5f, tr("Back"));
+    }
+
+    // 下の説明（長い文は、折り返す）
+    panel(16, 416, 624, 462);
+    const auto lines = netplay::lobby_list::Wrap(o.description, 584.0f, [&](const std::string& t) { return c.width(12.5f, t); });
+    for (size_t i = 0; i < lines.size() && i < 3; ++i)
+    {
+        c.text(28, 439.0f + (static_cast<float>(i) - ((std::min)(lines.size(), static_cast<size_t>(3)) - 1) * 0.5f) * 14.5f,
+            12.5f, c.col(225, 232, 248), lines[i], 0, 584);
+    }
+    c.text(624, 471, 10.5f, c.col(140, 155, 195), o.keys, 2, 600);
+}
+
+void DrawNetplayWindow()
+{
+    netplay::hooks::WindowView v;
+    if (!netplay::hooks::GetNetplayWindow(&v)) { return; }
+    using netplay::hooks::Tone;
+    NetplayCanvas c(v.brightness);
+    ImDrawList* dl = c.dl;
+    auto color = [&](Tone t) {
+        switch (t)
+        {
+        case Tone::Bright: return c.col(255, 255, 255);
+        case Tone::Dim: return c.col(160, 172, 202);
+        case Tone::Error: return c.col(255, 120, 120);
+        case Tone::Warn: return c.col(255, 214, 110);
+        case Tone::Ok: return c.col(120, 240, 150);
+        default: return c.col(215, 224, 245);
+        }
+    };
+    if (!v.badge.empty())
+    {
+        const float w = c.width(12, v.badge) + 20;
+        // 右上の端。見出しの右の名前・人数（中心 33）にかぶらない高さ
+        dl->AddRectFilled(ImVec2(632 - w, 3), ImVec2(632, 23), c.col(8, 14, 42, 240), 10.0f);
+        dl->AddRect(ImVec2(632 - w, 3), ImVec2(632, 23), color(v.badgeTone), 10.0f);
+        c.text(622, 13, 11.5f, color(v.badgeTone), v.badge, 2);
+    }
+    if (!v.open) { return; }
+
+    // 長い文は「\n」で分ける
+    std::vector<netplay::hooks::WindowLine> lines;
+    for (const auto& l : v.lines)
+    {
+        size_t at = 0;
+        while (at <= l.text.size())
+        {
+            const size_t br = l.text.find('\n', at);
+            auto part = l;
+            part.text = l.text.substr(at, br == std::string::npos ? std::string::npos : br - at);
+            lines.push_back(part);
+            if (br == std::string::npos) { break; }
+            at = br + 1;
+        }
+    }
+    const float w = 448.0f;
+    const float h = 52.0f + lines.size() * 24.0f + v.options.size() * 36.0f + (v.hint.empty() ? 10.0f : 38.0f);
+    const float x = (640.0f - w) * 0.5f;
+    const float y = (480.0f - h) * 0.5f;
+    dl->AddRectFilled(ImVec2(0, 0), ImVec2(640, 480), c.col(0, 0, 0, 150));
+    const float cut = 18.0f;
+    const ImVec2 pts[5] = {{x, y}, {x + w, y}, {x + w, y + h - cut}, {x + w - cut, y + h}, {x, y + h}};
+    dl->AddConvexPolyFilled(pts, 5, c.col(12, 22, 58, 252));
+    dl->AddPolyline(pts, 5, c.col(140, 160, 215), ImDrawFlags_Closed, 1.5f);
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + 6.0f, y + h), c.col(40, 110, 235));
+    c.text(320, y + 24, 20, color(v.titleTone), v.title, 1, w - 40);
+    dl->AddLine(ImVec2(x + 24, y + 42), ImVec2(x + w - 24, y + 42), c.col(100, 120, 170), 1.0f);
+    float ly = y + 62.0f;
+    for (const auto& l : lines)
+    {
+        c.text(320, ly, l.minor ? 12.0f : 14.0f, color(l.tone), l.text, 1, w - 40);
+        ly += 24.0f;
+    }
+    ly -= 8.0f;
+    for (size_t i = 0; i < v.options.size(); ++i)
+    {
+        const bool sel = static_cast<int>(i) == v.selected;
+        c.card(x + 104, ly, w - 208, 30, sel, 8);
+        c.text(320, ly + 15, 14, c.ink(sel), v.options[i], 1, w - 230);
+        ly += 36.0f;
+    }
+    if (!v.hint.empty()) { c.text(320, y + h - 19, 12, color(v.hintTone), v.hint, 1, w - 40); }
+}
+
+// 元のトレーニングへ戻している間、途中の画面（メニュー・タイトル・キャラクター選択）を隠す
+void DrawOriginCover()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    ImFont* font = (g_badgeFont != nullptr) ? g_badgeFont : ImGui::GetFont();
+    const float fs = (g_badgeFont != nullptr) ? kBadgeFontPx : ImGui::GetFontSize();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, IM_COL32(10, 14, 28, 255));
+    const std::string t = netplay::i18n::Tr("Returning to training...");
+    const float w = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, t.c_str()).x;
+    const float cx = io.DisplaySize.x * 0.5f, y = io.DisplaySize.y * 0.5f;
+    dl->AddText(font, fs, ImVec2(cx - w * 0.5f, y - fs), IM_COL32(235, 240, 250, 255), t.c_str());
+    const int on = static_cast<int>(GetTickCount64() / 300 % 3);
+    for (int i = 0; i < 3; ++i) { dl->AddCircleFilled(ImVec2(cx + (i - 1) * 18.0f, y + fs), 4.0f, i == on ? IM_COL32(255, 200, 80, 255) : IM_COL32(80, 92, 120, 255)); }
 }
 
 void DrawRankedDialog()
@@ -3947,6 +4941,7 @@ void DrawRankedDialog()
     auto textW = [&](float size, const std::string& t) { return font->CalcTextSizeA(size, FLT_MAX, 0.0f, t.c_str()).x; };
 
     if (info.rematch) { DrawBetweenGames(info, dl, font, W, H); return; }
+    if (info.confirmOnly) { DrawConfirmBox(info, dl, font, base, W, H, 120); return; }
 
     if (!info.note.empty())
     {
@@ -3977,13 +4972,32 @@ void DrawRankedDialog()
 
     if (info.buttonCount == 0)
     {
+        const bool onCards = netplay::hooks::GetMainCards(nullptr);
+        if (onCards && info.searching) { return; }   // 札と一言に出ている
+        // ルーム・オプション・対戦履歴は、下まで中身がある: 探している間は、右上の小さな印にする
+        if (info.searching && (netplay::hooks::GetRoomsView(nullptr) || netplay::hooks::GetOptionsView(nullptr) || netplay::hooks::GetLogView(nullptr)))
+        {
+            const std::string text = info.hint.empty() ? info.title : info.title + "   " + info.hint;
+            const float maxW = W * 0.62f;
+            float size = base * 0.46f;
+            const float full = textW(size, text);
+            if (full > maxW && full > 0.0f) { size *= maxW / full; }
+            const float w = textW(size, text) + 20.0f;
+            const ImVec2 a(W - 8.0f - w, H * 0.004f), b(W - 8.0f, H * 0.004f + size + 6.0f);
+            dl->AddRectFilled(a, b, IM_COL32(10, 16, 28, 235), (b.y - a.y) * 0.5f);
+            dl->AddRect(a, b, info.modeTag.empty() ? IM_COL32(150, 170, 200, 210) : MatchModeColors(info).edge, (b.y - a.y) * 0.5f, 0, 1.2f);
+            dl->AddText(font, size, ImVec2(a.x + 10.0f, a.y + 3.0f), IM_COL32(255, 255, 255, 255), text.c_str());
+            return;
+        }
+        const bool onList = onCards || netplay::hooks::GetLobbyView(nullptr);   // ロビーも、下に説明欄がある
         // 探している間・知らせ: 下の真ん中に、細い帯（SF6 の「対戦相手を検索中…」と同じ並び）。
         // 見出しは1行、操作の案内は、あれば、その下に小さく。体力ゲージ・タイマーの上下を、ふさがない
         float fs = base * 0.62f;
-        const float maxW = W * 0.34f;
-        const float lw0 = textW(fs, info.title);
+        const auto slim = netplay::main_cards::SlimBanner(onList, info.modeTag, info.title);
+        const float maxW = W * (onList ? 0.55f : 0.34f);   // 最初の画面では、札の名前も同じ行に入るので、広めに
+        const float lw0 = textW(fs, slim.title);
         if (lw0 > maxW && lw0 > 0.0f) { fs *= maxW / lw0; }
-        const float tw = textW(fs, info.title);
+        const float tw = textW(fs, slim.title);
         float hs = 0.0f, hw = 0.0f;
         if (!info.hint.empty())
         {
@@ -3996,12 +5010,14 @@ void DrawRankedDialog()
         const float boxH = fs + padY * 2.0f + (hs > 0.0f ? hs + 3.0f : 0.0f);
         const float cx = W * 0.5f;
         // 画面の一番下（EFZ のゲージ）には、かぶらない: 帯の下端を、画面の高さの 91% に合わせる
-        const ImVec2 p0(cx - boxW * 0.5f, H * 0.91f - boxH);
-        const ImVec2 p1(cx + boxW * 0.5f, H * 0.91f);
+        const bool onNetplay = onList || netplay::hooks::GetRoomsView(nullptr) || netplay::hooks::GetOptionsView(nullptr) || netplay::hooks::GetLogView(nullptr);
+        const float bottom = netplay::main_cards::SlimBannerBottom(onNetplay, H, boxH);   // NETPLAY の画面では、下の段のボタンにかぶらない高さ
+        const ImVec2 p0(cx - boxW * 0.5f, bottom - boxH);
+        const ImVec2 p1(cx + boxW * 0.5f, bottom);
         dl->AddRectFilled(p0, p1, IM_COL32(10, 16, 28, 200), 3.0f);
         dl->AddRect(p0, p1, info.modeTag.empty() ? IM_COL32(150, 170, 200, 210) : MatchModeColors(info).edge, 3.0f, 0, 1.2f);
-        DrawModeTag(info, dl, font, base * 0.62f, cx, p0.y);
-        dl->AddText(font, fs, ImVec2(cx - tw * 0.5f, p0.y + padY), IM_COL32(255, 255, 255, 255), info.title.c_str());
+        if (slim.tagAbove) { DrawModeTag(info, dl, font, base * 0.62f, cx, p0.y); }
+        dl->AddText(font, fs, ImVec2(cx - tw * 0.5f, p0.y + padY), IM_COL32(255, 255, 255, 255), slim.title.c_str());
         if (hs > 0.0f)
         {
             dl->AddText(font, hs, ImVec2(cx - hw * 0.5f, p0.y + padY + fs + 3.0f), IM_COL32(190, 205, 230, 255), info.hint.c_str());
@@ -4026,28 +5042,42 @@ void DrawRankedDialog()
             const float w = textW(size, t);
             return (w > areaW && w > 0.0f) ? size * (areaW / w) : size;
         };
-        const float tSz = fitW(base * 1.05f, info.title);
-        const float dSz = info.detail.empty() ? 0.0f : VersusFit(font, base * 0.95f, info.detail, info.detailRank, areaW);
+        float tSz = fitW(base * 1.05f, info.title);
+        float dSz = info.detail.empty() ? 0.0f : VersusFit(font, base * 0.95f, info.detail, info.detailRank, areaW);
         const float bSz = base * 0.72f;
-        const float hSz = info.hint.empty() ? 0.0f : fitW(base * 0.8f, info.hint);
+        float hSz = info.hint.empty() ? 0.0f : fitW(base * 0.8f, info.hint);
         const float bPad = 3.0f;
         const float bH = bSz + bPad * 2.0f;
-        const float padV = 7.0f, gp = 4.0f;
+        const float gp = 4.0f;
         float contentH = tSz + (dSz > 0.0f ? gp + dSz : 0.0f) + (hSz > 0.0f ? 0.0f : 0.0f) + (hSz > 0.0f ? gp + hSz : 0.0f);
-        contentH = (std::max)(contentH, numSz);
-        const float by1 = H * 0.91f, by0 = by1 - contentH - padV * 2.0f;   // 下端は、91%（一番下のゲージには、かぶらない）
+        // NETPLAY の画面では、下の案内の欄に重ね、札は帯の中に入れる。ほかの画面では、下端は 91%（一番下のゲージには、かぶらない）
+        const bool onNetplay = netplay::hooks::GetMainCards(nullptr) || netplay::hooks::GetLobbyView(nullptr) || netplay::hooks::GetRoomsView(nullptr)
+            || netplay::hooks::GetOptionsView(nullptr) || netplay::hooks::GetLogView(nullptr);
+        const float tagSz = base * 0.72f, tagH = info.modeTag.empty() ? 0.0f : tagSz * 1.36f + 5.0f;
+        const float padV = onNetplay ? 4.0f : 7.0f;
+        // 相手の名前と案内の両方が出るときも、下の段のボタン（画面の 82.5%）にかからないように、文字を小さくする
+        const float room = H * (0.9875f - 0.825f) - tagH - padV * 2.0f;
+        if (onNetplay && contentH > room)
+        {
+            const float k = room / contentH;
+            tSz *= k; dSz *= k; hSz *= k; contentH = room;
+        }
+        contentH = netplay::main_cards::FoundBandContent(onNetplay, contentH, numSz, tagH);
+        const auto band = netplay::main_cards::PlaceFoundBand(onNetplay, H, contentH + padV * 2.0f, tagH);
+        const float by1 = band.bottom, by0 = band.top;
         const ImVec2 p0(bx0, by0), p1(bx1, by1);
         const ModeColors mc = MatchModeColors(info);
         dl->AddRectFilled(p0, p1, mc.back, 4.0f);
         dl->AddRect(p0, p1, mc.edge, 4.0f, 0, 2.6f);
         dl->AddRect(ImVec2(p0.x + 4.0f, p0.y + 4.0f), ImVec2(p1.x - 4.0f, p1.y - 4.0f), mc.edge2, 3.0f, 0, 1.0f);
-        DrawModeTag(info, dl, font, base * 1.05f, (bx0 + bx1) * 0.5f, by0);
-        const float midY = (by0 + by1) * 0.5f;
+        if (band.tagInside) { DrawModeTag(info, dl, font, tagSz, (areaX0 + areaX1) * 0.5f, by0 + padV + tagH - 4.0f); }
+        else { DrawModeTag(info, dl, font, base * 1.05f, (bx0 + bx1) * 0.5f, by0); }
+        const float midY = ((band.tagInside ? by0 + tagH : by0) + by1) * 0.5f;
         if (info.countdown >= 0)
         {
             char num[16] = {};
             std::snprintf(num, sizeof(num), "%02d", info.countdown);
-            const float nx = bx0 + W * 0.022f, ny = midY - numSz * 0.5f;
+            const float nx = bx0 + W * 0.022f, ny = (by0 + by1) * 0.5f - numSz * 0.5f;
             dl->AddText(font, numSz, ImVec2(nx - 1.5f, ny), IM_COL32(190, 90, 255, 200), num);
             dl->AddText(font, numSz, ImVec2(nx + 1.5f, ny), IM_COL32(190, 90, 255, 200), num);
             dl->AddText(font, numSz, ImVec2(nx, ny), IM_COL32(255, 255, 255, 255), num);
@@ -4527,6 +5557,7 @@ void Render(IDirect3DDevice9* device)
     netplay::ranked_menu::RenderTick();
     netplay::video_player::RenderTick();
     trial::runtime::RenderTick();   // コンボトライアル: キー（F6 など）
+    netplay::origin_return::RenderTick();   // 対戦のあと、元のトレーニングへ戻す（試作）
 
     DeviceRenderScope render(device);
     if (!render.Admitted()) return;
@@ -4534,13 +5565,18 @@ void Render(IDirect3DDevice9* device)
 
     namespace ah = netplay::bridge::async_host;
     const bool debugAvailable = netplay::mod_settings::IsDebugMenuEnabled();
-    const bool wantRankedDialog = netplay::ranked_menu::HasDialog();
+    const bool wantCover = netplay::origin_return::Covering();
+    const bool wantRankedDialog = netplay::ranked_menu::HasDialog() || wantCover;
     const bool wantIndicator =
         (((ah::IsActive() && ah::IsMinimized()) || netplay::hooks::IsLobbyBackgrounded())
             && !netplay::hooks::IsNetplayMenuActive())
         || wantRankedDialog
         || trial::runtime::HudVisible() || trial::commands::MenuOpen();
     const bool wantPanel = debugAvailable && g_panelOpen;
+    const bool wantCards = netplay::hooks::GetMainCards(nullptr);
+    const bool wantNetplayViews = netplay::hooks::GetLobbyView(nullptr) || netplay::hooks::GetRoomsView(nullptr)
+        || netplay::hooks::GetOptionsView(nullptr) || netplay::hooks::GetLogView(nullptr)
+        || netplay::hooks::GetNetplayWindow(nullptr);
 
     const bool wantRtText =
         InterlockedCompareExchange(&g_rtTextPublished, 0, 0) != 0;
@@ -4548,8 +5584,8 @@ void Render(IDirect3DDevice9* device)
     const bool menuWantsRtText = netplay::mod_settings::IsMenuTtfTextEnabled()
         && netplay::hooks::IsNetplayMenuActive()
         && !netplay::hooks::IsOnlineSimulationUiSuspended();
-    const bool needsInitialization = (debugAvailable || menuWantsRtText) && !HasImGuiContext();
-    if (!needsInitialization && !wantPanel && !wantIndicator && !wantRtText)
+    const bool needsInitialization = (debugAvailable || menuWantsRtText || wantCards || wantNetplayViews) && !HasImGuiContext();
+    if (!needsInitialization && !wantPanel && !wantIndicator && !wantRtText && !wantCards && !wantNetplayViews)
     {
         return;
     }
@@ -4645,7 +5681,7 @@ void Render(IDirect3DDevice9* device)
         return;
     }
 
-    if (!wantPanel && !wantIndicator && !wantRtText)
+    if (!wantPanel && !wantIndicator && !wantRtText && !wantCards && !wantNetplayViews)
     {
         return;
     }
@@ -4693,10 +5729,23 @@ void Render(IDirect3DDevice9* device)
     {
         DrawRtTextItems();
     }
+    if (wantCards)
+    {
+        DrawMainCards();   // メニューの文字の上、知らせやダイアログの下
+    }
+    if (wantNetplayViews)
+    {
+        DrawLobby();
+        DrawRooms();
+        DrawOptions();
+        DrawBattleLog();
+        DrawNetplayWindow();   // ロビーの上
+    }
     if (wantIndicator)
     {
         DrawAsyncIndicator();
         DrawComboTrialHud();
+        if (wantCover) { DrawOriginCover(); }   // 途中の画面を隠す。成立の知らせは、この上に出す
         DrawRankedDialog();
     }
     if (wantPanel)
@@ -4765,6 +5814,15 @@ int MeasureRtTextWidth(RtTextProfile profile, const char* text)
     }
     const ImVec2 textSize = font->CalcTextSizeA(RtFontPxFor(profile), FLT_MAX, 0.0f, text);
     return static_cast<int>((textSize.x + 1.9f) * 0.5f);
+}
+
+float RtTextBrightness()
+{
+    EnsureRtTextLock();
+    EnterCriticalSection(&g_rtTextLock);
+    const float brightness = g_rtTextActiveBrightness;
+    LeaveCriticalSection(&g_rtTextLock);
+    return brightness;
 }
 
 void BeginRtTextFrame()

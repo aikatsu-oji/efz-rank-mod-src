@@ -1,4 +1,5 @@
 #include "netplay/core/battle_log_menu.h"
+#include "netplay/core/log_list.h"
 #include "mod_identity.h"
 
 #include "efz_netplay_state.h"
@@ -192,12 +193,6 @@ struct State
     int browserSelection = 0;
     int filtersSelection = 0;
     int detailSelection = 0;
-    int browserListSelection = 0;
-    int browserActionSelection = netplay::menu::kBattleLogVisibleSessionRows;
-    int filtersFieldSelection = 0;
-    int filtersActionSelection = 7;
-    int detailListSelection = 0;
-    int detailActionSelection = netplay::menu::kBattleLogVisibleGameRows;
     int browserPage = 0;
     int detailPage = 0;
     int detailSessionIndex = -1;
@@ -608,8 +603,6 @@ int GetCurrentContentCount();
 int GetBrowserSelectableSessionCount();
 int GetDetailSelectableGameCount();
 int ClampSelectionForCurrentView(int selection);
-void RememberGroupedSelection(View view, int selection);
-bool TogglePaneSelection(int currentSelection, int* outNextSelection);
 void SetSelection(uint32_t screenContext, int selection);
 int GetBrowserResultCount();
 int GetBrowserPageCount();
@@ -4534,11 +4527,16 @@ int GetCurrentContentCount()
     }
 }
 
+// 一覧の画面の並び: 行 0..n-1、前後ページ（使わない）、上の操作、戻る。上下は log_list.h
+constexpr int kBrowserFiltersIndex = netplay::menu::kBattleLogVisibleSessionRows + 2;
+constexpr int kBrowserBackIndex = netplay::menu::kBattleLogVisibleSessionRows + 3;
+constexpr int kDetailBackIndex = netplay::menu::kBattleLogVisibleGameRows + 2;
+
 int GetBrowserSelectableSessionCount()
 {
     const int remaining =
         GetBrowserResultCount() - g_state.browserPage * netplay::menu::kBattleLogVisibleSessionRows;
-    return (std::max)(1, (std::min)(remaining, netplay::menu::kBattleLogVisibleSessionRows));
+    return (std::max)(0, (std::min)(remaining, netplay::menu::kBattleLogVisibleSessionRows));
 }
 
 int GetDetailSelectableGameCount()
@@ -4546,13 +4544,13 @@ int GetDetailSelectableGameCount()
     const BattleLogSession* session = GetDetailSession();
     if (session == nullptr)
     {
-        return 1;
+        return 0;
     }
 
     const int remaining =
         static_cast<int>(session->matches.size())
         - g_state.detailPage * netplay::menu::kBattleLogVisibleGameRows;
-    return (std::max)(1, (std::min)(remaining, netplay::menu::kBattleLogVisibleGameRows));
+    return (std::max)(0, (std::min)(remaining, netplay::menu::kBattleLogVisibleGameRows));
 }
 
 int ClampSelectionForCurrentView(int selection)
@@ -4560,97 +4558,14 @@ int ClampSelectionForCurrentView(int selection)
     switch (g_state.view)
     {
     case View::Browser:
-        if (selection < netplay::menu::kBattleLogVisibleSessionRows)
-        {
-            return (std::max)(0, (std::min)(selection, GetBrowserSelectableSessionCount() - 1));
-        }
-        return (std::max)(
-            netplay::menu::kBattleLogVisibleSessionRows,
-            (std::min)(selection, netplay::menu::kBattleLogVisibleSessionRows + 3));
+        return netplay::log_list::Clamp(selection, GetBrowserSelectableSessionCount(), kBrowserFiltersIndex, kBrowserBackIndex);
     case View::Filters:
         return (std::max)(0, (std::min)(selection, 9));
     case View::SetDetail:
-        if (selection < netplay::menu::kBattleLogVisibleGameRows)
-        {
-            return (std::max)(0, (std::min)(selection, GetDetailSelectableGameCount() - 1));
-        }
-        return (std::max)(
-            netplay::menu::kBattleLogVisibleGameRows,
-            (std::min)(selection, netplay::menu::kBattleLogVisibleGameRows + 2));
+        return netplay::log_list::Clamp(selection, GetDetailSelectableGameCount(), -1, kDetailBackIndex);
     case View::Summary:
     default:
         return (std::max)(0, (std::min)(selection, 4));
-    }
-}
-
-void RememberGroupedSelection(View view, int selection)
-{
-    switch (view)
-    {
-    case View::Browser:
-        if (selection < netplay::menu::kBattleLogVisibleSessionRows)
-        {
-            g_state.browserListSelection = selection;
-        }
-        else
-        {
-            g_state.browserActionSelection = selection;
-        }
-        break;
-    case View::Filters:
-        if (selection < 7)
-        {
-            g_state.filtersFieldSelection = selection;
-        }
-        else
-        {
-            g_state.filtersActionSelection = selection;
-        }
-        break;
-    case View::SetDetail:
-        if (selection < netplay::menu::kBattleLogVisibleGameRows)
-        {
-            g_state.detailListSelection = selection;
-        }
-        else
-        {
-            g_state.detailActionSelection = selection;
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-bool TogglePaneSelection(int currentSelection, int* outNextSelection)
-{
-    if (outNextSelection == nullptr)
-    {
-        return false;
-    }
-
-    switch (g_state.view)
-    {
-    case View::Browser:
-        *outNextSelection =
-            currentSelection < netplay::menu::kBattleLogVisibleSessionRows
-                ? ClampSelectionForCurrentView(g_state.browserActionSelection)
-                : ClampSelectionForCurrentView(g_state.browserListSelection);
-        return true;
-    case View::Filters:
-        *outNextSelection =
-            currentSelection < 7
-                ? ClampSelectionForCurrentView(g_state.filtersActionSelection)
-                : ClampSelectionForCurrentView(g_state.filtersFieldSelection);
-        return true;
-    case View::SetDetail:
-        *outNextSelection =
-            currentSelection < netplay::menu::kBattleLogVisibleGameRows
-                ? ClampSelectionForCurrentView(g_state.detailActionSelection)
-                : ClampSelectionForCurrentView(g_state.detailListSelection);
-        return true;
-    default:
-        return false;
     }
 }
 
@@ -4658,7 +4573,6 @@ void SetSelection(uint32_t screenContext, int selection)
 {
     const int clamped = ClampSelectionForCurrentView(selection);
     *GetSelectionStorage(g_state.view) = clamped;
-    RememberGroupedSelection(g_state.view, clamped);
 
     if (screenContext == 0)
     {
@@ -5682,7 +5596,7 @@ bool ConsumeEditKeyEdge(int virtualKey)
         return false;
     }
 
-    const bool down = (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+    const bool down = virtualKey == VK_ESCAPE ? netplay::input::EscapeDown() : (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
     const size_t index = static_cast<size_t>(virtualKey);
     const bool pressed = down && g_state.edit.keyDown[index] == 0;
     g_state.edit.keyDown[index] = down ? 1u : 0u;
@@ -6807,12 +6721,6 @@ void ResetState()
     g_state.activeFilter.gameCount = "Any";
     g_state.activeFilter.characterSwitches = "Any";
     g_state.draftFilter = g_state.activeFilter;
-    g_state.browserListSelection = 0;
-    g_state.browserActionSelection = netplay::menu::kBattleLogVisibleSessionRows;
-    g_state.filtersFieldSelection = 0;
-    g_state.filtersActionSelection = 7;
-    g_state.detailListSelection = 0;
-    g_state.detailActionSelection = netplay::menu::kBattleLogVisibleGameRows;
 }
 
 bool EnterMenu()
@@ -6948,7 +6856,6 @@ std::string BuildRowSecondaryText(NetplayMenuAction action)
 std::string BuildFooterText(NetplayMenuAction selectedAction)
 {
     std::string footer;
-    std::string hint;
     if (g_state.edit.active)
     {
         footer = Tr("Typing filter name. Enter/A=Apply  B/Esc=Cancel  Backspace=Delete");
@@ -7039,63 +6946,11 @@ std::string BuildFooterText(NetplayMenuAction selectedAction)
         }
     }
 
-    if (!g_state.edit.active)
-    {
-        if (g_state.view == View::Summary)
-        {
-            hint =
-                g_state.summaryMode == SummaryMode::Search
-                    ? Tr("Press C to Switch to Profile")
-                    : (g_state.summaryMode == SummaryMode::FullLog
-                        ? Tr("Press C to Switch to Profile")
-                        : Tr("Press C to Switch to Full Summary"));
-        }
-        else if (g_state.view == View::Filters)
-        {
-            hint =
-                selectedAction == NetplayMenuAction::BattleLogApplyFilters
-                    || selectedAction == NetplayMenuAction::BattleLogResetFilters
-                    || selectedAction == NetplayMenuAction::BattleLogBack
-                ? Tr("Press C to Switch to Fields")
-                : Tr("Press C to Switch to Actions");
-        }
-        else if (g_state.view == View::Browser)
-        {
-            hint =
-                selectedAction >= NetplayMenuAction::BattleLogBrowserPrevPage
-                    && selectedAction <= NetplayMenuAction::BattleLogBack
-                ? Tr("Press C to Switch to Set List")
-                : Tr("Press C to Switch to Actions");
-        }
-        else if (g_state.view == View::SetDetail)
-        {
-            hint =
-                selectedAction >= NetplayMenuAction::BattleLogDetailPrevPage
-                    && selectedAction <= NetplayMenuAction::BattleLogBack
-                ? Tr("Press C to Switch to Games")
-                : Tr("Press C to Switch to Actions");
-        }
-    }
-
     if (HasStatusMessage())
     {
-        if (hint.empty())
-        {
-            return Tr(g_state.statusMessage);
-        }
-        return Tr(g_state.statusMessage) + "\n" + hint;
+        return Tr(g_state.statusMessage);
     }
-
-    if (footer.empty())
-    {
-        return hint;
-    }
-    if (hint.empty())
-    {
-        return footer;
-    }
-
-    return footer + "\n" + hint;
+    return footer;
 }
 
 bool HandleVerticalNavigation(int currentSelection, int delta, int* outNextSelection)
@@ -7108,52 +6963,14 @@ bool HandleVerticalNavigation(int currentSelection, int delta, int* outNextSelec
     switch (g_state.view)
     {
     case View::Browser:
-        if (currentSelection < netplay::menu::kBattleLogVisibleSessionRows)
-        {
-            const int count = GetBrowserSelectableSessionCount();
-            const int local = (currentSelection + delta + count) % count;
-            *outNextSelection = local;
-            return true;
-        }
-        else
-        {
-            constexpr int kActionCount = 4;
-            const int firstAction = netplay::menu::kBattleLogVisibleSessionRows;
-            const int local = ((currentSelection - firstAction) + delta + kActionCount) % kActionCount;
-            *outNextSelection = firstAction + local;
-            return true;
-        }
+        *outNextSelection = netplay::log_list::Step(currentSelection, delta, GetBrowserSelectableSessionCount(), kBrowserFiltersIndex, kBrowserBackIndex);
+        return true;
     case View::Filters:
-        if (currentSelection < 7)
-        {
-            constexpr int kFieldCount = 7;
-            *outNextSelection = (currentSelection + delta + kFieldCount) % kFieldCount;
-            return true;
-        }
-        else
-        {
-            constexpr int kActionCount = 3;
-            const int firstAction = 7;
-            const int local = ((currentSelection - firstAction) + delta + kActionCount) % kActionCount;
-            *outNextSelection = firstAction + local;
-            return true;
-        }
+        *outNextSelection = (currentSelection + (delta > 0 ? 1 : -1) + 10) % 10;
+        return true;
     case View::SetDetail:
-        if (currentSelection < netplay::menu::kBattleLogVisibleGameRows)
-        {
-            const int count = GetDetailSelectableGameCount();
-            const int local = (currentSelection + delta + count) % count;
-            *outNextSelection = local;
-            return true;
-        }
-        else
-        {
-            constexpr int kActionCount = 3;
-            const int firstAction = netplay::menu::kBattleLogVisibleGameRows;
-            const int local = ((currentSelection - firstAction) + delta + kActionCount) % kActionCount;
-            *outNextSelection = firstAction + local;
-            return true;
-        }
+        *outNextSelection = netplay::log_list::Step(currentSelection, delta, GetDetailSelectableGameCount(), -1, kDetailBackIndex);
+        return true;
     case View::Summary:
     default:
         return false;
@@ -7200,19 +7017,6 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
             || horizontalDir != 0
             || verticalDir != 0
             || buttonC != 0;
-
-        if (buttonCEdge)
-        {
-            int nextSelection = selectedIndex;
-            if (TogglePaneSelection(selectedIndex, &nextSelection))
-            {
-                *inactivityCounter = 0;
-                SetSelection(screenContext, nextSelection);
-                hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-                consumed = true;
-                goto next_player;
-            }
-        }
 
         if (g_state.view == View::Summary)
         {
@@ -7290,9 +7094,15 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
             hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
             consumed = true;
         }
-        else if (g_state.view == View::Browser
-            && selectedIndex < netplay::menu::kBattleLogVisibleSessionRows
-            && horizontalEdge)
+        else if (g_state.view == View::Filters && selectedIndex >= 7 && horizontalEdge)
+        {
+            // 下の段の 3 つは、左右でも移れる
+            *inactivityCounter = 0;
+            SetSelection(screenContext, 7 + (selectedIndex - 7 + horizontalDir + 3) % 3);
+            hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
+            consumed = true;
+        }
+        else if (g_state.view == View::Browser && horizontalEdge)
         {
             bool pageChanged = false;
             if (horizontalDir < 0 && g_state.browserPage > 0)
@@ -7314,26 +7124,12 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
             {
                 *inactivityCounter = 0;
                 RebuildMenuEntries();
-                SetSelection(screenContext, g_state.browserListSelection);
+                SetSelection(screenContext, selectedIndex);
                 hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
                 consumed = true;
             }
         }
-        else if (g_state.view == View::Browser
-            && selectedIndex >= netplay::menu::kBattleLogVisibleSessionRows
-            && horizontalEdge)
-        {
-            *inactivityCounter = 0;
-            constexpr int kActionCount = 4;
-            const int firstAction = netplay::menu::kBattleLogVisibleSessionRows;
-            const int local = ((selectedIndex - firstAction) + horizontalDir + kActionCount) % kActionCount;
-            SetSelection(screenContext, firstAction + local);
-            hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-            consumed = true;
-        }
-        else if (g_state.view == View::SetDetail
-            && selectedIndex < netplay::menu::kBattleLogVisibleGameRows
-            && horizontalEdge)
+        else if (g_state.view == View::SetDetail && horizontalEdge)
         {
             bool pageChanged = false;
             if (horizontalDir < 0 && g_state.detailPage > 0)
@@ -7355,22 +7151,10 @@ bool HandleInput(uint32_t screenContext, const uint8_t* inputBytes, uint32_t* in
             {
                 *inactivityCounter = 0;
                 RebuildMenuEntries();
-                SetSelection(screenContext, g_state.detailListSelection);
+                SetSelection(screenContext, selectedIndex);
                 hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
                 consumed = true;
             }
-        }
-        else if (g_state.view == View::SetDetail
-            && selectedIndex >= netplay::menu::kBattleLogVisibleGameRows
-            && horizontalEdge)
-        {
-            *inactivityCounter = 0;
-            constexpr int kActionCount = 3;
-            const int firstAction = netplay::menu::kBattleLogVisibleGameRows;
-            const int local = ((selectedIndex - firstAction) + horizontalDir + kActionCount) % kActionCount;
-            SetSelection(screenContext, firstAction + local);
-            hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-            consumed = true;
         }
         else if (verticalEdge)
         {
@@ -7413,30 +7197,12 @@ bool HandleCancel(uint32_t screenContext)
             -1);
         return true;
     case View::Browser:
-        if (*GetSelectionStorage(View::Browser) < netplay::menu::kBattleLogVisibleSessionRows)
-        {
-            SetSelection(screenContext, g_state.browserActionSelection);
-            hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-            return true;
-        }
         SwitchView(screenContext, View::Summary, -1);
         return true;
     case View::Filters:
-        if (*GetSelectionStorage(View::Filters) < 7)
-        {
-            SetSelection(screenContext, g_state.filtersActionSelection);
-            hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-            return true;
-        }
         SwitchView(screenContext, g_state.filterReturnView, -1);
         return true;
     case View::SetDetail:
-        if (*GetSelectionStorage(View::SetDetail) < netplay::menu::kBattleLogVisibleGameRows)
-        {
-            SetSelection(screenContext, g_state.detailActionSelection);
-            hooks::PlayUiSound(screenContext, netplay::constants::kSfxMove);
-            return true;
-        }
         SwitchView(screenContext, View::Browser, -1);
         return true;
     default:
@@ -7770,6 +7536,173 @@ bool DrawImageOverlayGdi(uint32_t screenContext, bool allowWindowDc)
     }
 
     return DrawBrowserIconsGdi(screenContext, allowWindowDc);
+}
+
+Snapshot GetSnapshot(int selection)
+{
+    Snapshot out;
+    out.view = g_state.view == View::Summary ? 0 : (g_state.view == View::Browser ? 1 : (g_state.view == View::Filters ? 2 : 3));
+    out.selected = ClampSelectionForCurrentView(selection);
+    const NetplayMenuAction action = out.selected < g_state.spec.entryCount
+        ? g_state.entries[static_cast<size_t>(out.selected)].action
+        : NetplayMenuAction::BattleLogBack;
+    out.description = BuildFooterText(action);
+
+    // 自分（絞り込んだ名前があれば、その人）を左に置く
+    const std::string me = netplay::text::TrimAscii(
+        g_state.activeFilter.playerName.empty() ? g_state.currentNickname : g_state.activeFilter.playerName);
+    auto sideOf = [&](const BattleLogSession& session) {
+        return netplay::log_list::SideOf(netplay::text::TrimAscii(session.p1Name), netplay::text::TrimAscii(session.p2Name), me);
+    };
+    auto judge = [](int side, int left, int right) {
+        return side == 0 ? 0 : static_cast<int>(netplay::log_list::Judge(left, right));
+    };
+    auto pair = [](int left, int right) { return std::to_string(left) + " - " + std::to_string(right); };
+    auto character = [](const std::string& name) { return std::string(Tr(name)); };
+    auto gameRow = [&](const BattleLogMatch& match, int number, int side) {
+        GameRowView row;
+        const bool swap = side == 2;
+        const int left = swap ? match.p2Rounds : match.p1Rounds;
+        const int right = swap ? match.p1Rounds : match.p2Rounds;
+        row.label = "G" + std::to_string(number);
+        row.left = character(swap ? match.p2CharacterDisplay : match.p1CharacterDisplay);
+        row.right = character(swap ? match.p1CharacterDisplay : match.p2CharacterDisplay);
+        row.rounds = pair(left, right);
+        row.duration = FormatDurationShort(match.durationSeconds);
+        row.outcome = judge(side, left, right);
+        return row;
+    };
+
+    if (g_state.view == View::Summary)
+    {
+        const BattleLogSummary& summary = GetDisplayedSummary();
+        char buffer[160] = {};
+        std::snprintf(buffer, sizeof(buffer),
+            g_state.summaryMode == SummaryMode::Search ? Tr("Found %d set(s), %d game(s)") : Tr("Loaded %d set(s), %d game(s)"),
+            summary.totalSessions, summary.totalGames);
+        out.headerRight = buffer;
+        out.section = std::string(BuildSummaryTitleText()) + "  " + BuildSummaryIdentityText();
+        const std::string none = "-";
+        auto rate = [&](int wins, int losses) {
+            const double percent = ComputeWinRatePercent(wins, losses);
+            if (percent < 0.0) { return none; }
+            char text[64] = {};
+            std::snprintf(text, sizeof(text), "%.1f%%  (%d-%d)", percent, wins, losses);
+            return std::string(text);
+        };
+        const bool done = summary.completedSessions > 0;
+        if (summary.hasPerspective)
+        {
+            out.stats.emplace_back(Tr("Set win rate"), rate(summary.setWins, summary.setLosses));
+            out.stats.emplace_back(Tr("Game win rate"), rate(summary.gameWins, summary.gameLosses));
+        }
+        else
+        {
+            out.stats.emplace_back(Tr("Sets played"), std::to_string(summary.completedSessions));
+            out.stats.emplace_back(Tr("Games played"), std::to_string(summary.totalGames));
+        }
+        std::snprintf(buffer, sizeof(buffer), "%.1f", summary.averageGamesPerCompletedSet);
+        out.stats.emplace_back(Tr("Games per set"), done ? std::string(buffer) : none);
+        out.stats.emplace_back(Tr("Time per set"), done ? FormatDurationShort(summary.averageSetDurationSeconds) : none);
+        std::snprintf(buffer, sizeof(buffer), Tr("%s / %d games"),
+            FormatDurationShort(summary.longestSetByDurationSeconds).c_str(), summary.longestSetByGamesCount);
+        out.stats.emplace_back(Tr("Longest set"), done ? std::string(buffer) : none);
+        out.stats.emplace_back(Tr("Total play time"), FormatDurationShort(summary.totalDurationSeconds));
+        std::string used;
+        for (size_t i = 0; i < summary.topCharacters.size() && i < 3; ++i)
+        {
+            used += (used.empty() ? "" : "   ") + character(summary.topCharacters[i].first) + " " + std::to_string(summary.topCharacters[i].second);
+        }
+        out.stats.emplace_back(Tr("Most used"), used.empty() ? none : used);
+        out.recent = BuildSummaryRecentText();
+        out.buttons = {
+            g_state.summaryMode == SummaryMode::Search ? Tr("View the found sets") : Tr("View my sets"),
+            Tr("Search with conditions"), Tr("View all sets"), Tr("Reload the log")};
+        out.keys = Tr("Up/Down: choose    Confirm: open    C: my summary / all    Esc / Cancel: back");
+    }
+    else if (g_state.view == View::Browser)
+    {
+        out.headerRight = BuildBrowserPageText();
+        out.condition = IsDefaultMineFilter(g_state.activeFilter) ? std::string(Tr("My sets"))
+            : (IsDefaultAllFilter(g_state.activeFilter) ? std::string(Tr("All sets")) : BuildFilterSummary(g_state.activeFilter));
+        out.empty = Tr("No sets found.");
+        const int rows = GetBrowserSelectableSessionCount();
+        for (int slot = 0; slot < rows; ++slot)
+        {
+            SetRowView row;
+            if (const BattleLogSession* session = GetSessionByIndex(GetSessionIndexForVisibleSlot(slot)))
+            {
+                const int side = sideOf(*session);
+                const int left = side == 2 ? GetSessionFinalScoreRight(*session) : GetSessionFinalScoreLeft(*session);
+                const int right = side == 2 ? GetSessionFinalScoreLeft(*session) : GetSessionFinalScoreRight(*session);
+                row.when = FormatDateTime(session->date, session->time);
+                row.name = side == 0 ? session->p1Name + " vs " + session->p2Name : "vs " + (side == 1 ? session->p2Name : session->p1Name);
+                row.score = pair(left, right);
+                row.outcome = judge(side, left, right);
+            }
+            out.sets.push_back(row);
+        }
+        out.hasPrev = g_state.browserPage > 0;
+        out.hasNext = g_state.browserPage + 1 < GetBrowserPageCount();
+        if (out.selected < rows)
+        {
+            if (const BattleLogSession* session = GetSessionByIndex(GetSessionIndexForVisibleSlot(out.selected)))
+            {
+                out.preview = out.selected;
+                out.previewTitle = out.sets[static_cast<size_t>(out.selected)].name;
+                out.previewScore = out.sets[static_cast<size_t>(out.selected)].score;
+                out.previewMeta = out.sets[static_cast<size_t>(out.selected)].when + "   " + FormatDurationShort(session->totalDurationSeconds);
+                const int side = sideOf(*session);
+                for (size_t i = 0; i < session->matches.size(); ++i)
+                {
+                    out.previewGames.push_back(gameRow(session->matches[i], static_cast<int>(i) + 1, side));
+                }
+            }
+        }
+        out.keys = Tr("Up/Down: choose    Left/Right: page    Confirm: details    Esc / Cancel: back");
+    }
+    else if (g_state.view == View::Filters)
+    {
+        for (int i = 0; i < 7 && i < g_state.spec.entryCount; ++i)
+        {
+            const NetplayMenuAction field = g_state.entries[static_cast<size_t>(i)].action;
+            out.fields.emplace_back(BuildRowLabel(field), BuildRowSecondaryText(field));
+        }
+        out.buttons = {Tr("APPLY FILTERS"), Tr("RESET FILTERS")};
+        out.keys = g_state.edit.active
+            ? Tr("Enter: apply    Esc: cancel    Backspace: delete")
+            : Tr("Up/Down: choose    Left/Right: change value    Confirm: edit / run    Esc / Cancel: back");
+    }
+    else
+    {
+        out.keys = Tr("Up/Down: choose    Left/Right: page    Esc / Cancel: back to the list");
+        if (const BattleLogSession* session = GetDetailSession())
+        {
+            const int side = sideOf(*session);
+            const bool swap = side == 2;
+            out.headerRight = FormatDateTime(session->date, session->time);
+            out.leftName = swap ? session->p2Name : session->p1Name;
+            out.rightName = swap ? session->p1Name : session->p2Name;
+            out.score = pair(swap ? GetSessionFinalScoreRight(*session) : GetSessionFinalScoreLeft(*session),
+                swap ? GetSessionFinalScoreLeft(*session) : GetSessionFinalScoreRight(*session));
+            char buffer[64] = {};
+            std::snprintf(buffer, sizeof(buffer), Tr("%d games"), static_cast<int>(session->matches.size()));
+            out.meta = FormatDurationShort(session->totalDurationSeconds) + "   " + buffer + "   "
+                + (session->p1SwitchedCharacter || session->p2SwitchedCharacter ? Tr("Has character changes") : Tr("No character changes"));
+            const int rows = GetDetailSelectableGameCount();
+            for (int slot = 0; slot < rows; ++slot)
+            {
+                if (const BattleLogMatch* match = GetMatchForVisibleDetailSlot(slot))
+                {
+                    out.games.push_back(gameRow(*match, g_state.detailPage * netplay::menu::kBattleLogVisibleGameRows + slot + 1, side));
+                }
+            }
+            out.hasPrev = g_state.detailPage > 0;
+            out.hasNext = g_state.detailPage + 1 < GetDetailPageCount();
+        }
+        out.empty = Tr("No games in this set.");
+    }
+    return out;
 }
 
 uint8_t GetMenuDetailForStateExport()

@@ -4,6 +4,9 @@
 #include "netplay/core/tls_http_client.h"
 
 #include "logger.h"
+#if EFZ_LOBBY_DEMO
+#include "netplay/core/lobby_demo.h"
+#endif
 
 #include <atomic>
 #include <cctype>
@@ -2213,6 +2216,13 @@ bool ListPublicRooms(std::vector<PublicRoomSummary>* outRooms, std::string* outE
         return false;
     }
 
+#if EFZ_LOBBY_DEMO
+    if (demo::Scenario() == "rooms")
+    {
+        demo::Rooms(*outRooms);
+        return true;
+    }
+#endif
     const std::string body = DoLobbyHttpGetPath("/l?action=list&game=efz");
     if (body.empty())
     {
@@ -2458,6 +2468,13 @@ const std::string& LobbySession::GetNickname() const
 LobbyStatus LobbySession::GetStatus() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+#if EFZ_LOBBY_DEMO
+    if (const std::string scene = demo::Scenario(); !scene.empty())
+    {
+        // 申し込みの処理も同じ一覧を見るように、手元の状態ごと書き換える（試験のビルドだけ）
+        demo::Apply(scene, const_cast<LobbyStatus&>(m_status));
+    }
+#endif
     return m_status;
 }
 
@@ -3279,6 +3296,13 @@ bool LobbySession::DoLeave()
 
 std::string LobbySession::DoHttpGet(const std::string& path)
 {
+#if EFZ_LOBBY_DEMO
+    if (!demo::Scenario().empty())   // 架空の一覧を出している間は、サーバーに何も送らない
+    {
+        // 申し込みと受ける操作だけは成功の返事を作る（申し込み中・参加中の窓を確かめるため）
+        return path.find("action=challenge") != std::string::npos || path.find("accept") != std::string::npos ? std::string("{\"status\":\"OK\"}") : std::string();
+    }
+#endif
     const bool shutdownRequest = m_shouldStop.load();
     const DWORD connectTimeoutMs =
         shutdownRequest ? kShutdownConnectTimeoutMs : kConnectTimeoutMs;

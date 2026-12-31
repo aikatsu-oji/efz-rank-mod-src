@@ -6,6 +6,7 @@
 #include "netplay/bridge/session_bridge.h"
 #include "netplay/bridge/netplay_state_export.h"
 #include "ranked/between_sync.h"
+#include "ranked/custom_invite.h"
 #include "ranked/sync_check.h"
 #include "ranked/ranked_guard.h"
 #include "netplay/bridge/async_hosting.h"
@@ -103,6 +104,7 @@ std::atomic<bool> g_gateArmed{false}, g_gateHeld{false}, g_askOpen{false}, g_rel
 std::atomic<bool> g_finalOpen{false}, g_finalDone{false}, g_finalLost{false}, g_finalHeldSeen{false};
 std::atomic<uint32_t> g_lastNativeFrameTick{0};   // ゲーム自身の更新（入力の更新）が、最後に来た時刻
 std::atomic<bool> g_stallFreeze{false};
+std::atomic<bool> g_leaveBoxMask{false};      // キャラ選択の「対戦をやめる」の窓が開いている
 std::atomic<bool> g_soloHold{false};         // 相手が対応していない（ランチャー・古い版）: 対戦が終わったリザルト画面を、この側だけで残す
 std::atomic<int> g_soloFrames{0}, g_lastScreen{-1};
 std::atomic<uint32_t> g_peerGoneTick{0};      // 相手のゲームが居なくなったと、フレームのフックが知らせた時刻（0 = まだ）   // 決着後のリザルト画面を残している / もう戻ってよい
@@ -122,6 +124,7 @@ void ClearGate()
     g_soloHold = false;
     g_soloFrames = 0;
     g_stallFreeze = false;
+    g_leaveBoxMask = false;
     netplay::key_ini::MaskLocalInput(false);
 }
 
@@ -472,6 +475,13 @@ bool BetweenGames()
     return g.state == State::Playing && g.between.IsOpen();
 }
 
+bool OpponentCannotAsk()
+{
+    // つながってから 5 秒は、相手が対応しているかの知らせを待つ
+    return g.state == State::Playing && g.params.custom && !g_gateArmed.load() && Now() - g.stateTick >= 5000u;
+}
+void MaskForLeaveBox(bool on) { g_leaveBoxMask = on; }
+
 int BetweenRound() { return g.between.Round(); }
 int BetweenSecondsLeft() { return BetweenGames() ? g.between.SecondsLeft(Now()) : 0; }
 int BetweenMsLeft() { return BetweenGames() ? g.between.MsLeft(Now()) : 0; }
@@ -511,7 +521,7 @@ bool ResultFrame(int screen, bool preview, bool nativeFrame)
     g_gateFrames = frames;
     // この PC の入力を止める: リザルト画面の始めと、答えを待つ間（決着後のカードも含む）
     const bool asking = g_askOpen.load() || g_finalOpen.load() || g_releasing.load() || (preview && held && !g_previewReleased.load());
-    netplay::key_ini::MaskLocalInput(g_gate.InGuard() || asking);
+    netplay::key_ini::MaskLocalInput(g_gate.InGuard() || asking || g_leaveBoxMask.load());
     return clear;
 }
 
@@ -810,18 +820,18 @@ void Tick()
             const int p1 = st.sessionP1Wins;   // P1 is the host
             const int p2 = st.sessionP2Wins;
             const int reportedBefore = g.reportedHost + g.reportedGuest;
-            while (g.reportedHost < p1 && g.reportedHost + g.reportedGuest < 3)
+            const ranked::MatchRules rules = ranked::MatchRules::For(g.params.custom, GamesToWin());   // 既定 2 本先取。テスト用に ini で 1 にできる
+            while (g.reportedHost < p1 && rules.CanReport(g.reportedHost + g.reportedGuest))
             {
                 ++g.reportedHost;
                 PostGame(g.params.serverUrl, g.params.token, g.params.matchId, g.reportedHost + g.reportedGuest, "host");
             }
-            while (g.reportedGuest < p2 && g.reportedHost + g.reportedGuest < 3)
+            while (g.reportedGuest < p2 && rules.CanReport(g.reportedHost + g.reportedGuest))
             {
                 ++g.reportedGuest;
                 PostGame(g.params.serverUrl, g.params.token, g.params.matchId, g.reportedHost + g.reportedGuest, "guest");
             }
-            const int winsNeeded = GamesToWin();   // 既定 2。テスト用に ini で 1 にできる
-            if (g.reportedHost >= winsNeeded || g.reportedGuest >= winsNeeded)
+            if (rules.Decided(g.reportedHost, g.reportedGuest))
             {
                 g.between.Reset();
                 g_askOpen = false;
@@ -881,7 +891,7 @@ void Tick()
                     {
                         mod::Log("ranked_match: sync-check MISMATCH game %d: mine role=%c p1=%u p2=%u, opponent's report game %d role=%c p1=%d p2=%d - ending this match as void",
                             gameNo, myRole, static_cast<unsigned>(lc1), static_cast<unsigned>(lc2), pg, pr == 0 ? '?' : pr, pp1, pp2);
-                        RaiseAbort("self", "sync_mismatch");
+                        RaiseAbort("self", ranked::SyncMismatchDetail(gameNo, myRole, lc1, lc2, pg, pr, pp1, pp2).c_str());
                         return;
                     }
                     if (!g.loggedSilentPeer && onBattle && g.battleSinceTick != 0 && !g.sync.Heard() && now - g.battleSinceTick > 20000u)

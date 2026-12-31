@@ -587,7 +587,7 @@ InputResult HandleInput(
 
     if (escapeDown != nullptr)
     {
-        *escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        *escapeDown = netplay::input::EscapeDown();
     }
 
     UpdateCaretBlink(state);

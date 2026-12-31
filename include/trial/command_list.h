@@ -27,6 +27,7 @@ struct View
 
 // マルチメニューのタイルから開く
 void Open();
+void PressBack();                        // Esc: same as the Cancel button of the open list
 bool MenuOpen();
 // 閉じる（マルチメニューのキー・通信対戦の開始）
 void CloseMenu();

@@ -1,4 +1,5 @@
 #include "ranked/ranked_session.h"
+#include "ranked/sync_check.h"
 #include "ranked/json_lite.h"
 #include "ranked/rank_api.h"
 #include "ranked/chat_phrases.h"
@@ -28,6 +29,22 @@ bool EndpointHostOk(const std::string& s)
     if (s.empty() || s.size() > 15) { return false; }
     for (const char c : s) { if (!((c >= '0' && c <= '9') || c == '.')) { return false; } }
     return true;
+}
+
+constexpr uint64_t kInviteWaitMs = 30000;    // the server's INVITE_WAIT_MS
+constexpr uint64_t kInviteGraceMs = 4000;    // サーバーの知らせが届かなくても、少し待って、自分で終える
+constexpr uint64_t kInviteStartMs = 10000;   // 受けてから、match.start が来るまで
+
+InviteOutcome OutcomeOf(const std::string& code)   // custom.declined の reason と、error の code
+{
+    if (code == "declined") return InviteOutcome::Declined;
+    if (code == "timeout") return InviteOutcome::TimedOut;
+    if (code == "busy") return InviteOutcome::Busy;
+    if (code == "offline") return InviteOutcome::Offline;
+    if (code == "maintenance") return InviteOutcome::Maintenance;
+    if (code == "blocked") return InviteOutcome::Blocked;
+    if (code == "in_match") return InviteOutcome::InMatch;
+    return InviteOutcome::Failed;
 }
 
 const char* CancelReasonText(const std::string& reason)
@@ -100,10 +117,14 @@ void Session::Reset()
     const bool keepAbort = m_abortOnStart;
     const SearchPause pause = m_pause;   // 探索の休止は、つなぎ直しても続く
     const bool pausedNew = m_pausedNew;
+    const InviteOutcome outcome = m_inviteOutcome;   // まだ見せていない、招待の結果
+    const std::string outcomeName = m_inviteOutcomeName;
     *this = Session();
     m_abortOnStart = keepAbort;
     m_pause = pause;
     m_pausedNew = pausedNew;
+    m_inviteOutcome = outcome;
+    m_inviteOutcomeName = outcomeName;
 }
 
 // 対戦の結果の知らせに入っている、自分の段位（profile.rank）
@@ -150,6 +171,7 @@ void Session::OnClosed(int closeCode, const std::string& error)
     // 4001（同じアカウントが、ほかから（ランチャーなど）つないだ）では、遊んでいる試合を、止めない。サーバーは、試合を続けている
     if ((m_phase == SessionPhase::Starting || m_phase == SessionPhase::Playing) && closeCode != 4001) { m_ended = true; }
     m_phase = SessionPhase::Failed;
+    if (m_invite != InviteState::None) { EndInvite(InviteOutcome::Failed); }
     m_matchReady = false;
     m_notice = (closeCode == 4001) ? "SIGNED IN ELSEWHERE (LAUNCHER?)" : (closeCode == 4002) ? "IN A MATCH ELSEWHERE" : (closeCode == 4003) ? "TOKEN REPLACED" : (closeCode == 4004) ? "ACCOUNT DISABLED" : "DISCONNECTED";
 }
@@ -161,19 +183,82 @@ bool Session::Search(const std::string& mode, uint64_t nowMs)
         return false;
     }
     if (m_pause.Active(nowMs)) { return false; }   // サーバーが、探索を休ませている
+    if (m_invite == InviteState::Waiting || m_invite == InviteState::Answered) { return false; }   // 招待の返事・開始を待っている
     m_mode = mode;
     m_phase = SessionPhase::Queued;
     m_queuedAtMs = nowMs;
     m_notice.clear();
     m_matchReady = false;
     std::string join = "{\"type\":\"queue.join\",\"mode\":\"" + mode + "\"";
-    if (m_endpointPort > 0 && m_endpointPort < 65536 && EndpointHostOk(m_endpointHost))
-    {
-        join += ",\"endpoint\":{\"host\":\"" + m_endpointHost + "\",\"port\":" + std::to_string(m_endpointPort) + "}";
-    }
+    join += EndpointField();
     join += std::string(",\"replayConsent\":") + (m_replayConsent ? "true" : "false");
     join += "}";
     m_outbox.push_back(join);
+    return true;
+}
+
+std::string Session::EndpointField() const
+{
+    if (m_endpointPort <= 0 || m_endpointPort >= 65536 || !EndpointHostOk(m_endpointHost)) { return std::string(); }
+    return ",\"endpoint\":{\"host\":\"" + m_endpointHost + "\",\"port\":" + std::to_string(m_endpointPort) + "}";
+}
+
+void Session::EndInvite(InviteOutcome outcome)
+{
+    if (outcome != InviteOutcome::None) { m_inviteOutcome = outcome; m_inviteOutcomeName = m_inviteName; }
+    m_invite = InviteState::None;
+    m_inviteId.clear();
+    m_inviteName.clear();
+    m_inviteAlert = false;
+}
+
+void Session::SendInviteAnswer(const std::string& fromId, bool accept)
+{
+    m_outbox.push_back("{\"type\":\"custom.respond\",\"fromId\":" + Quote(fromId) + ",\"accept\":" +
+        (accept ? "true" + EndpointField() : std::string("false")) + "}");
+}
+
+bool Session::Invite(const std::string& targetId, const std::string& name, uint64_t nowMs)
+{
+    if (targetId.empty() || m_invite != InviteState::None) { return false; }
+    if (m_phase != SessionPhase::Connected && m_phase != SessionPhase::Queued) { return false; }
+    m_phase = SessionPhase::Connected;   // サーバーは、申し込んだ人を列から外す
+    m_notice.clear();
+    m_invite = InviteState::Waiting;
+    m_inviteId = targetId;
+    m_inviteName = name;
+    m_inviteDeadlineMs = nowMs + kInviteWaitMs;
+    m_inviteOutcome = InviteOutcome::None;
+    m_outbox.push_back("{\"type\":\"custom.invite\",\"targetId\":" + Quote(targetId) + EndpointField() + "}");
+    return true;
+}
+
+bool Session::CancelInvite()
+{
+    if (m_invite != InviteState::Waiting) { return false; }
+    m_outbox.push_back("{\"type\":\"custom.cancel\"}");
+    EndInvite(InviteOutcome::None);
+    return true;
+}
+
+bool Session::RespondInvite(bool accept, uint64_t nowMs)
+{
+    if (m_invite != InviteState::Incoming) { return false; }
+    SendInviteAnswer(m_inviteId, accept);
+    m_inviteAlert = false;
+    if (!accept) { EndInvite(InviteOutcome::None); return true; }
+    m_invite = InviteState::Answered;
+    m_inviteDeadlineMs = nowMs + kInviteStartMs;
+    return true;
+}
+
+bool Session::TakeInviteOutcome(InviteOutcome* outcome, std::string* name)
+{
+    if (m_inviteOutcome == InviteOutcome::None) { return false; }
+    if (outcome != nullptr) { *outcome = m_inviteOutcome; }
+    if (name != nullptr) { *name = m_inviteOutcomeName; }
+    m_inviteOutcome = InviteOutcome::None;
+    m_inviteOutcomeName.clear();
     return true;
 }
 
@@ -195,7 +280,7 @@ bool Session::MatchConnected()
 {
     if (m_phase != SessionPhase::Starting) { return false; }
     m_phase = SessionPhase::Playing;
-    m_outbox.push_back("{\"type\":\"match.connected\",\"matchId\":" + Quote(m_start.matchId) + ",\"perGame\":false}");
+    m_outbox.push_back("{\"type\":\"match.connected\",\"matchId\":" + Quote(m_start.matchId) + ",\"perGame\":" + (m_start.custom ? "true" : "false") + "}");
     return true;
 }
 
@@ -213,7 +298,7 @@ bool Session::MatchAbort(const std::string& reason, const std::string& detail)
     m_outbox.push_back("{\"type\":\"match.abort\",\"matchId\":" + Quote(m_start.matchId) + ",\"reason\":\"" + r + "\"" +
         (d.empty() ? std::string() : ",\"detail\":\"" + d + "\"") + "}");
     m_phase = SessionPhase::Connected;
-    m_notice = (r == "quit") ? "MATCH ENDED" : (d == "sync_mismatch" ? "MATCH VOID - THE SCREENS DIFFERED" : "MATCH ABORTED");
+    m_notice = AbortNotice(r, d);
     m_ended = true;
     m_endKind = (r == "quit") ? 3 : 0;   // quit = この側がやめた。それ以外（中断）は、結果による終わりではない
     if (r == "quit") { m_lastEndKind = 3; }
@@ -244,6 +329,15 @@ bool Session::Cancel()
     if (m_phase != SessionPhase::Queued) { return false; }
     m_phase = SessionPhase::Connected;
     m_notice = "SEARCH CANCELLED";
+    m_carriedNotice.clear();
+    m_outbox.push_back("{\"type\":\"queue.leave\"}");
+    return true;
+}
+
+bool Session::LeaveQueue()
+{
+    if (m_phase == SessionPhase::Queued) { return Cancel(); }
+    if (m_phase != SessionPhase::Connected) { return false; }
     m_outbox.push_back("{\"type\":\"queue.leave\"}");
     return true;
 }
@@ -284,6 +378,7 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
 
     if (type == "match.found")
     {
+        if (m_invite == InviteState::Incoming) { SendInviteAnswer(m_inviteId, false); EndInvite(InviteOutcome::None); }   // 成立が先
         m_offer = MatchOffer();
         m_offer.matchId = v.StringOr("matchId");
         m_offer.role = v.StringOr("role");
@@ -301,12 +396,37 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
         }
         if (m_offer.matchId.empty()) { return; }
         m_phase = SessionPhase::Found;
+        m_carriedNotice.clear();
         m_foundAtMs = nowMs;
         m_notice.clear();
         m_alert = true;
     }
     else if (type == "match.start")
     {
+        if (v.BoolOr("custom", false))
+        {
+            // 招待から始まる試合: match.found は来ない。取り消しと行き違ったときなど、待っていない開始は、相手をすぐ放す
+            const std::string id = v.StringOr("matchId");
+            if (id.empty()) { return; }
+            if ((m_invite != InviteState::Waiting && m_invite != InviteState::Answered) || (m_phase != SessionPhase::Connected && m_phase != SessionPhase::Queued))
+            {
+                m_outbox.push_back("{\"type\":\"match.abort\",\"matchId\":" + Quote(id) + ",\"reason\":\"quit\"}");
+                return;
+            }
+            m_offer = MatchOffer();
+            m_offer.matchId = id;
+            m_offer.role = v.StringOr("role");
+            m_offer.mode = v.StringOr("mode");
+            m_offer.opponentName = m_inviteName;
+            EndInvite(InviteOutcome::None);
+        }
+        else if (m_invite != InviteState::None && v.StringOr("matchId") == m_offer.matchId)
+        {
+            // ランクマ・フリーが先に始まった: 招待は、ここで終える
+            if (m_invite == InviteState::Incoming) { SendInviteAnswer(m_inviteId, false); }
+            else if (m_invite == InviteState::Waiting) { m_outbox.push_back("{\"type\":\"custom.cancel\"}"); }
+            EndInvite(InviteOutcome::None);
+        }
         m_matchReady = true;
         if (!m_abortOnStart)
         {
@@ -367,7 +487,9 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
         const json::Value* games = v.Find("games");
         const bool won = v.BoolOr("won", false);
         const json::Value* score = v.Find("score");
-        std::string line = won ? "YOU WON" : "YOU LOST";
+        const json::Value* wonValue = v.Find("won");
+        const bool draw = wonValue != nullptr && wonValue->type == json::Value::Type::Null;   // 勝ち数が同じまま、どちらかがやめた
+        std::string line = draw ? "MATCH ENDED" : won ? "YOU WON" : "YOU LOST";
         if (score != nullptr && score->IsObject())
         {
             char buf[40] = {};
@@ -425,6 +547,10 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
         }
         if (timedOut) { ++m_missedOffers; }
         m_notice = timedOut ? "TIMED OUT" : CancelReasonText(reason);
+        // 相手のせいで消えたとき: すぐに探し直すので、知らせを、少しの間、持ち越す
+        const bool byOpponent = reason == "opponent_declined" || reason == "opponent_timeout" || reason == "opponent_disconnected";
+        m_carriedNotice = byOpponent ? m_notice : std::string();
+        m_carriedAtMs = nowMs;
     }
     else if (type == "chat.msg" || type == "chat.history")
     {
@@ -449,6 +575,36 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
             ChatLog::Get().ReplaceHistory(list);
         }
     }
+    else if (type == "custom.invited")
+    {
+        const std::string from = v.StringOr("fromId");
+        if (from.empty()) { return; }
+        if (m_invite == InviteState::Waiting && from == m_inviteId) { SendInviteAnswer(from, true); return; }   // 互いに申し込んだ: そのまま始める
+        if ((m_phase != SessionPhase::Connected && m_phase != SessionPhase::Queued)
+            || m_invite == InviteState::Waiting || m_invite == InviteState::Answered)
+        {
+            SendInviteAnswer(from, false);   // 対戦の準備中・対戦中・ほかの招待の途中: 窓を出さずに断る
+            return;
+        }
+        const double within = v.NumberOr("withinMs", 30000.0);
+        m_invite = InviteState::Incoming;
+        m_inviteId = from;
+        m_inviteName = v.StringOr("from");
+        m_inviteDeadlineMs = nowMs + ((within > 0.0 && within <= 120000.0) ? static_cast<uint64_t>(within) : kInviteWaitMs);
+        m_inviteAlert = true;
+    }
+    else if (type == "custom.declined")
+    {
+        if (m_invite == InviteState::Waiting) { EndInvite(OutcomeOf(v.StringOr("reason"))); }
+    }
+    else if (type == "custom.cancelled")
+    {
+        if ((m_invite == InviteState::Incoming || m_invite == InviteState::Answered) && v.StringOr("fromId") == m_inviteId) { EndInvite(InviteOutcome::Cancelled); }
+    }
+    else if (type == "friends.changed")
+    {
+        m_friendsChanged = true;   // no content: the screen reads GET /me/friends again
+    }
     else if (type == "queue.paused")
     {
         // 本人側の失敗が続いたので、サーバーが、探索を休ませた。列から抜けて、探すのをやめる（対戦中・成立中の試合は、そのまま）
@@ -467,6 +623,11 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
     else if (type == "error")
     {
         const std::string code = v.StringOr("code");
+        if (m_invite == InviteState::Waiting && (code == "invalid" || code == "not_found" || OutcomeOf(code) != InviteOutcome::Failed))
+        {
+            EndInvite(OutcomeOf(code));
+            return;
+        }
         m_notice = "ERROR: " + (code.empty() ? std::string("unknown") : code);
         if (m_phase == SessionPhase::Queued || m_phase == SessionPhase::Found || m_phase == SessionPhase::Accepted)
         {
@@ -477,6 +638,11 @@ void Session::OnMessage(const std::string& text, uint64_t nowMs)
 
 void Session::Tick(uint64_t nowMs)
 {
+    if (m_invite == InviteState::Answered ? nowMs >= m_inviteDeadlineMs : (m_invite != InviteState::None && nowMs >= m_inviteDeadlineMs + kInviteGraceMs))
+    {
+        if (m_invite == InviteState::Waiting) { m_outbox.push_back("{\"type\":\"custom.cancel\"}"); }
+        EndInvite(m_invite == InviteState::Waiting ? InviteOutcome::TimedOut : m_invite == InviteState::Answered ? InviteOutcome::Failed : InviteOutcome::Cancelled);
+    }
     // サーバーの「期限切れ」の知らせが届かなくても、画面が固まらないように、少し待って、自分で戻る。
     if (m_phase == SessionPhase::Found || m_phase == SessionPhase::Accepted)
     {
@@ -511,10 +677,19 @@ SessionView Session::View(uint64_t nowMs) const
     v.maintenance = m_maintenance;
     v.maintenanceMessage = m_maintenanceMessage;
     v.notice = m_notice;
+    if (m_phase == SessionPhase::Queued && nowMs < m_carriedAtMs + 4000) { v.carriedNotice = m_carriedNotice; }
     v.missedOffers = m_missedOffers;
     v.matchReady = m_matchReady;
     v.matchActive = (m_phase == SessionPhase::Starting || m_phase == SessionPhase::Playing);
     v.resultLine = m_resultLine;
+    v.custom = m_start.custom && m_start.matchId == m_offer.matchId;
+    v.invite.state = m_invite;
+    v.invite.id = m_inviteId;
+    v.invite.name = m_inviteName;
+    if ((m_invite == InviteState::Waiting || m_invite == InviteState::Incoming) && nowMs < m_inviteDeadlineMs)
+    {
+        v.invite.secondsLeft = static_cast<int>((m_inviteDeadlineMs - nowMs + 999) / 1000);
+    }
     v.myRankKnown = m_myRankKnown;
     v.myPlacement = m_myPlacement;
     v.myRankName = m_myRankName;

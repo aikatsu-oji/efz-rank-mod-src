@@ -68,6 +68,7 @@ struct RecentMatch
 {
     std::string mode;        // ranked / free / custom
     std::string opponent;
+    std::string opponentId;  // empty when the server did not send one
     std::string result;      // win / lose / draw
     int scoreMe = 0, scoreOpp = 0;
     bool hasDelta = false;   // ランクの増減（ランク戦だけ）
@@ -98,6 +99,21 @@ struct ReplayRow             // GET /me/replays（自分の対戦のうち、リ
     int videos = 0;          // 動画になっている本数
     std::vector<std::pair<int, std::string>> replayIds;   // (何本目, リプレイの id)。ゲームの REPLAY に入れるために、ダウンロードする
 };
+
+// ---- friends / blocks ----
+// One person of the friend and block lists. presence: in_match / searching / online / offline (friends only). at: since / at (ms).
+struct Person { std::string id, name; RankInfo rank; TitleRef title; std::string presence; long long at = 0; };
+struct FriendList { std::vector<Person> friends, incoming, outgoing; int maxFriends = 200, maxOutgoing = 30; };
+struct ApiResult { bool ok = false; int status = 0; std::string code, state, error; };   // status 0 = nothing was answered; code: the server's "error"
+bool ParseFriends(const std::string& body, FriendList* out);
+bool ParseBlocks(const std::string& body, std::vector<Person>* out);
+// Blocking. status (may be null): the HTTP status, so that 404 (a server without the API) can be told apart.
+bool FetchFriends(const std::string& serverUrl, const std::string& token, FriendList* out, int* status = nullptr);
+bool FetchBlocks(const std::string& serverUrl, const std::string& token, std::vector<Person>* out, int* status = nullptr);
+ApiResult PutFriend(const std::string& serverUrl, const std::string& token, const std::string& id);      // request, or accept
+ApiResult DeleteFriend(const std::string& serverUrl, const std::string& token, const std::string& id);   // remove / cancel / reject
+ApiResult PutBlock(const std::string& serverUrl, const std::string& token, const std::string& id);
+ApiResult DeleteBlock(const std::string& serverUrl, const std::string& token, const std::string& id);
 
 bool FetchStats(const std::string& serverUrl, ServerStats* out);
 bool FetchLeaderboard(const std::string& serverUrl, int page, std::vector<LeaderRow>* out, std::string* error);

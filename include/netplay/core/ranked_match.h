@@ -24,6 +24,7 @@ struct Params
     std::string udpHost;
     int udpPort = 0;
     bool forceRelay = false;
+    bool custom = false;     // custom match: no limit of games, never decided by wins
 };
 
 enum class Event { None, Connected, Abort };
@@ -38,6 +39,9 @@ bool Active();
 // Between two games of a running match (the match goes on): the player is asked "continue / quit" (result screen) before the next character select.
 // Both answers are exchanged over the UDP bridge: "continue" closes the prompt only when the opponent continues too (see ranked/between_sync.h).
 bool BetweenGames();
+// Custom match against an opponent that cannot hold the result screen (the launcher): "continue / quit" is never asked, so quitting is offered on the character select.
+bool OpponentCannotAsk();
+void MaskForLeaveBox(bool on);                  // keep this PC's input away from the game while the quit box is open
 int BetweenRound();                             // number of finished games
 int BetweenSecondsLeft();                       // seconds left to answer (0 = time is up: treated as "quit")
 int BetweenMsLeft();

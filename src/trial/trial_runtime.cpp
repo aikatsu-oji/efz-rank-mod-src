@@ -1758,6 +1758,8 @@ void OpenMenu()
     mod::Log("combo_trial: list opened ('%s', %d trial(s))", g_listChar.c_str(), static_cast<int>(g_browse.size()));
 }
 
+void PressBack() { g_testKey = 6; }   // 一覧の「戻る」を、1 回押したことにする
+
 bool MenuOpen()
 {
     return g_menuOpen.load();

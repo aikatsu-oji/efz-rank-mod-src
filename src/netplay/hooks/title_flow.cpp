@@ -1,3 +1,4 @@
+#include "netplay/core/main_menu_cards.h"
 #include "netplay/hooks/internal/shared.h"
 #include "scoped_options_ini_access.h"
 #include "netplay/assets/assets.h"
@@ -2073,7 +2074,7 @@ void BeginRecoveryMenuInputQuarantine(uint32_t screenContext, const char* origin
     g_recoveryMenuInputQuarantineLoggedSuppress = false;
     g_recoveryMenuInputQuarantineLoggedHeldAfterWindow = false;
     g_recoveryMenuInputQuarantineLoggedLeaveSuppress = false;
-    g_netplayEscapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    g_netplayEscapeDown = netplay::input::EscapeDown();
     g_joinWaitToSpectateButtonDown = {};
     ClearTitleInputLatches(screenContext);
     mod::Log(
@@ -2093,7 +2094,7 @@ bool SuppressRecoveryMenuInputIfNeeded(
         return false;
     }
 
-    const bool escapeHeld = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    const bool escapeHeld = netplay::input::EscapeDown();
     const bool actionHeld = HasRecoveryMenuActionInput(inputBytes);
     const bool axisHeld = HasRecoveryMenuAxisInput(inputBytes);
     const bool cancelHeld = inputBytes != nullptr
@@ -4691,6 +4692,7 @@ void HandoffSpectateSession(uint32_t screenContext)
     g_netplayMenuState.backIndex = kNetplayDefaultBackIndex;
     g_netplayMenuState.renderLayout = {};
     g_netplayMenuState.lobbyScrollOffset = 0;
+    ResetLobbySelection();
     ResetMenuSlideTransition();
     ResetInlineEditState();
     ClearNetplayStatusMessage();
@@ -4866,7 +4868,7 @@ void EnterNetplayMenu(uint32_t screenContext, bool skipFadeOut)
     ClearNetplayStatusMessage();
     g_lastNetplayFrameLogTick = 0;
     g_hasLoggedInputSnapshot = false;
-    g_netplayEscapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    g_netplayEscapeDown = netplay::input::EscapeDown();
     ResetWindowFocusInputSuppression();
     g_pendingGlobalStateTransition = -1;
     g_returnToNetplayAfterMatch = false;
@@ -5016,6 +5018,7 @@ void LeaveNetplayMenu(uint32_t screenContext, bool keepHostSession)
     g_netplayMenuState.backgroundScrollOffset = 0.0;
     g_netplayMenuState.backgroundScrollTick = 0;
     g_netplayMenuState.lobbyScrollOffset = 0;
+    ResetLobbySelection();
     ResetMenuSlideTransition();
     ResetInlineEditState();
     ClearNetplayStatusMessage();
@@ -5212,6 +5215,7 @@ void HandoffConnectedSessionToVsHumanState(uint32_t screenContext)
     g_netplayMenuState.backIndex = kNetplayDefaultBackIndex;
     g_netplayMenuState.renderLayout = {};
     g_netplayMenuState.lobbyScrollOffset = 0;
+    ResetLobbySelection();
     ResetMenuSlideTransition();
     ResetInlineEditState();
     ClearNetplayStatusMessage();
@@ -5300,6 +5304,7 @@ void SwitchToMenu(uint32_t screenContext, NetplayMenuId menuId, int selection)
             BeginLobbySessionShutdown(returnToPlayerRooms);
         }
         g_netplayMenuState.lobbyScrollOffset = 0;
+        ResetLobbySelection();
         ResetLobbyChallengeNotificationState();
     }
     g_netplayMenuState.menuId = menuId;
@@ -5338,6 +5343,7 @@ void SwitchToMenu(uint32_t screenContext, NetplayMenuId menuId, int selection)
     {
         RebuildLobbyMenuEntries(0, 0);
         g_netplayMenuState.lobbyScrollOffset = 0;
+        ResetLobbySelection();
         netplay::lobby::LobbyJoinedRoom joinedRoom = {};
         if (netplay::player_rooms::ConsumePendingJoinedRoom(&joinedRoom))
         {
@@ -5368,6 +5374,7 @@ void SwitchToMenu(uint32_t screenContext, NetplayMenuId menuId, int selection)
     {
         RebuildLobbyMenuEntries(0, 0);
         g_netplayMenuState.lobbyScrollOffset = 0;
+        ResetLobbySelection();
         if (g_deferredLobbyRefreshPending)
         {
             mod::Log("SwitchToMenu: re-entering Lobby with existing session, refresh deferred until recovery completes");
@@ -5578,6 +5585,12 @@ void ExecuteNetplayAction(uint32_t screenContext, NetplayMenuAction action, int 
         // A ranked match is connecting or running: a session started from here would collide with it ("Session already active").
         mod::Log("NetplayAction: ignored - a ranked match is in progress (action=%s)", MenuActionToString(action));
         return;
+    }
+
+    if (g_netplayMenuState.menuId == NetplayMenuId::Main)
+    {
+        // 中の画面から戻ったとき、開いた札を選んでいるように
+        g_netplayMenuState.mainSelection = netplay::main_cards::ReturnSelection(action);
     }
 
     if (g_netplayMenuState.menuId == NetplayMenuId::Options
@@ -5829,9 +5842,6 @@ void ExecuteNetplayAction(uint32_t screenContext, NetplayMenuAction action, int 
     case NetplayMenuAction::LobbySlot4:
     case NetplayMenuAction::LobbySlot5:
     {
-        const int visSlot = static_cast<int>(action) - static_cast<int>(NetplayMenuAction::LobbySlot0);
-        const int realSlot = visSlot + g_netplayMenuState.lobbyScrollOffset;
-
         if (!g_lobbySession)
         {
             ShowStubActionMessage(owner, Tr("Lobby session unavailable."));
@@ -5839,13 +5849,17 @@ void ExecuteNetplayAction(uint32_t screenContext, NetplayMenuAction action, int 
         }
 
         const auto lobStatus = g_lobbySession->GetStatus();
-        if (realSlot >= static_cast<int>(lobStatus.displayEntries.size()))
+        // 行の番号ではなく、選んでいた相手を、いまの一覧から ID で引く（出入りがあっても、別の人にならない）
+        const int target = netplay::lobby_list::Target(g_lobbySelection, lobStatus.displayEntries);
+        if (target < 0)
         {
-            ShowStubActionMessage(owner, Tr("Invalid lobby slot."));
+            netplay::lobby_list::Selection gone = g_lobbySelection;
+            gone.lost = true;
+            ShowStubActionMessage(owner, Tr(netplay::lobby_list::LostText(gone, lobStatus.displayEntries, false)));
             break;
         }
 
-        const auto& entry = lobStatus.displayEntries[realSlot];
+        const auto& entry = lobStatus.displayEntries[target];
 
         if (entry.isSelf)
         {
@@ -6273,14 +6287,16 @@ char UpdateNetplayMenu(uint32_t screenContext)
     if (g_netplayMenuState.menuId == NetplayMenuId::Lobby)
     {
         int displayCount = 0;
-        int playingCount = 0;
+        bool listReady = false;
+        std::vector<netplay::lobby::LobbyDisplayEntry> listEntries;
         if (g_lobbySession)
         {
             const auto lobSt = g_lobbySession->GetStatus();
             if (lobSt.pollState == netplay::lobby::PollState::Polling)
             {
+                listReady = true;
+                listEntries = lobSt.displayEntries;
                 displayCount = static_cast<int>(lobSt.displayEntries.size());
-                playingCount = static_cast<int>(lobSt.playing.size());
                 UpdateLobbyChallengeNotificationState(screenContext, lobSt);
             }
             else
@@ -6292,14 +6308,10 @@ char UpdateNetplayMenu(uint32_t screenContext)
         {
             ResetLobbyChallengeNotificationState();
         }
-        RebuildLobbyMenuEntries(displayCount, playingCount);
-
-        const int visSlots = std::min(displayCount, netplay::menu::kLobbyMaxDisplayPlayers);
-        const int maxScroll = std::max(0, displayCount - visSlots);
-        if (g_netplayMenuState.lobbyScrollOffset > maxScroll)
-        {
-            g_netplayMenuState.lobbyScrollOffset = maxScroll;
-        }
+        // 対戦中の組も一覧（displayEntries）に入っているので、別の行は足さない
+        RebuildLobbyMenuEntries(displayCount, 0);
+        netplay::lobby_list::Sync(g_lobbySelection, listEntries, listReady);
+        g_netplayMenuState.lobbyScrollOffset = g_lobbySelection.offset;
 
         const int newCount = GetCurrentMenuEntryCount();
         if (newCount != g_netplayMenuState.optionCount && newCount > 0)
@@ -6308,6 +6320,11 @@ char UpdateNetplayMenu(uint32_t screenContext)
             g_netplayMenuState.backIndex   = newCount - 1;
             const int clampedSel = ClampSelectionToCurrentMenu(static_cast<int>(*selectionPtr));
             *selectionPtr = static_cast<int8_t>(clampedSel);
+        }
+        if (listReady && newCount > 0)
+        {
+            *selectionPtr = static_cast<int8_t>(ClampSelectionToCurrentMenu(
+                netplay::lobby_list::MenuSlot(g_lobbySelection, displayCount)));
         }
 
         if (g_deferredLobbyRefreshPending && g_lobbySession)
@@ -7501,8 +7518,11 @@ char UpdateNetplayMenu(uint32_t screenContext)
     {
         auto* const inputLatch = reinterpret_cast<uint8_t*>(screenContext + kOffsetInputLatchP1 + playerIndex);
         const int8_t vertical = static_cast<int8_t>(inputBytes[playerIndex + 14]);
+        // 左右は、最初の画面（札の並び）だけで使う
+        const bool onCards = g_netplayMenuState.menuId == NetplayMenuId::Main;
+        const int8_t horizontal = onCards ? static_cast<int8_t>(inputBytes[playerIndex + 12]) : 0;
 
-        if (vertical != 0)
+        if (vertical != 0 || horizontal != 0)
         {
             hadDirectionalInput = true;
             *inactivityCounter = 0;
@@ -7511,7 +7531,9 @@ char UpdateNetplayMenu(uint32_t screenContext)
                 PlayUiSound(screenContext, kSfxMove);
                 const int current = ClampSelectionToCurrentMenu(static_cast<int>(*selectionPtr));
                 const int delta = vertical > 0 ? 1 : -1;
-                int next = (current + delta + entryCount) % entryCount;
+                int next = onCards
+                    ? netplay::main_cards::Move(current, horizontal, vertical)
+                    : (current + delta + entryCount) % entryCount;
 
                 if (g_netplayMenuState.menuId == NetplayMenuId::Options)
                 {
@@ -7522,28 +7544,27 @@ char UpdateNetplayMenu(uint32_t screenContext)
                     }
                 }
 
+                if (g_netplayMenuState.menuId == NetplayMenuId::PlayerRooms && vertical != 0)
+                {
+                    int roomsNext = next;
+                    if (netplay::player_rooms::HandleVerticalNavigation(current, delta, &roomsNext))
+                    {
+                        next = roomsNext;
+                    }
+                }
+
                 if (g_netplayMenuState.menuId == NetplayMenuId::Lobby && g_lobbySession)
                 {
                     const auto lobSt = g_lobbySession->GetStatus();
-                    const int displayCount = static_cast<int>(lobSt.displayEntries.size());
-                    const int visSlots  = std::min(displayCount, netplay::menu::kLobbyMaxDisplayPlayers);
-
-                    if (delta > 0 && current == visSlots - 1 && next == visSlots)
+                    if (lobSt.pollState == netplay::lobby::PollState::Polling && !lobSt.displayEntries.empty())
                     {
-                        const int maxScroll = std::max(0, displayCount - visSlots);
-                        if (g_netplayMenuState.lobbyScrollOffset < maxScroll)
+                        if (vertical != 0)
                         {
-                            g_netplayMenuState.lobbyScrollOffset++;
-                            next = current;
+                            netplay::lobby_list::Move(g_lobbySelection, lobSt.displayEntries, vertical > 0 ? 1 : -1);
                         }
-                    }
-                    else if (delta < 0 && current == 0 && next == entryCount - 1)
-                    {
-                        if (g_netplayMenuState.lobbyScrollOffset > 0)
-                        {
-                            g_netplayMenuState.lobbyScrollOffset--;
-                            next = current;
-                        }
+                        g_netplayMenuState.lobbyScrollOffset = g_lobbySelection.offset;
+                        next = netplay::lobby_list::MenuSlot(
+                            g_lobbySelection, static_cast<int>(lobSt.displayEntries.size()));
                     }
                 }
 

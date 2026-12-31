@@ -11,6 +11,12 @@
 namespace ranked
 {
 namespace json { struct Value; }
+// 探している間の見出し（英語のキー。画面には、訳して出す）
+inline const char* SearchingKey(const std::string& mode)
+{
+    return mode == "both" ? "SEARCHING (RANKED + FREE)" : mode == "free" ? "SEARCHING (FREE)" : "SEARCHING (RANKED)";
+}
+
 enum class SessionPhase : uint8_t
 {
     Offline = 0,   // not connected
@@ -50,6 +56,32 @@ struct MatchStart
     bool replayBoth = false;
 };
 
+// Custom match invite (from a profile). One at a time, in either direction.
+enum class InviteState : uint8_t
+{
+    None = 0,
+    Waiting,       // we asked; waiting for the answer
+    Incoming,      // somebody asked us; the player has not answered yet
+    Answered,      // we accepted; waiting for match.start
+};
+// How an invite ended without a match. Shown once.
+enum class InviteOutcome : uint8_t
+{
+    None = 0,
+    Declined, TimedOut, Busy, Offline, Maintenance,
+    Blocked,       // this side blocks the other. Being blocked BY the other is never told: the server lets it time out
+    InMatch,       // this side is in a match
+    Cancelled,     // the one who asked us has cancelled
+    Failed,        // connection lost, or an answer we do not know
+};
+struct InviteView
+{
+    InviteState state = InviteState::None;
+    std::string id;            // the other player
+    std::string name;
+    int secondsLeft = 0;
+};
+
 struct SessionView
 {
     SessionPhase phase = SessionPhase::Offline;
@@ -61,6 +93,7 @@ struct SessionView
     bool maintenance = false;
     std::string maintenanceMessage;
     std::string notice;            // last event, one short line (English, shown on the page)
+    std::string carriedNotice;     // the opponent ended the offer: still shown for a moment after the search has started again
     bool matchReady = false;       // match.start arrived
     bool matchActive = false;      // Starting or Playing: the connection and the game own the session
     // From the game.result / match.result of the running match (cleared at match.start)
@@ -72,6 +105,8 @@ struct SessionView
     bool pointsDeltaKnown = false; // ranked only: at least one game changed the points
     int pointsDelta = 0;           // sum over the games of this match
     std::string resultLine;        // last match.result summary (e.g. "WON 2-1"); empty until a result arrives
+    InviteView invite;
+    bool custom = false;           // the match being started / played is a custom match (offer.mode is "free" then)
 };
 
 class Session
@@ -86,11 +121,20 @@ public:
     // 対戦の結果で新しく付いた称号の id を、取り出す（取り出したら空になる）
     std::vector<std::string> TakeNewTitles() { std::vector<std::string> v; v.swap(m_newTitles); return v; }
 
+    bool TakeFriendsChanged() { const bool c = m_friendsChanged; m_friendsChanged = false; return c; }   // friends.changed: read the lists again
+
     // Commands. Return false when the current phase does not allow them (nothing is queued for sending).
     bool Search(const std::string& mode, uint64_t nowMs);   // mode: "ranked", "free" or "both" (search both at once)
     bool Cancel();
+    bool LeaveQueue();   // Cancel(), but also when only connected: the server may have put us back in its queue (e.g. the opponent declined)
     bool Accept();
     bool Decline();
+    // Custom match invite. The endpoint (SetEndpoint) goes with Invite and with accepting, so find it first.
+    bool Invite(const std::string& targetId, const std::string& name, uint64_t nowMs);   // leaves the queue (the server does the same)
+    bool CancelInvite();
+    bool RespondInvite(bool accept, uint64_t nowMs);
+    bool TakeInviteAlert() { const bool a = m_inviteAlert; m_inviteAlert = false; return a; }   // true once per invite received
+    bool TakeInviteOutcome(InviteOutcome* outcome, std::string* name);                          // true once per ended invite
     // Search pause (queue.paused): Search() refuses until it is over. Kept through Reset() (a reconnect does not end it).
     bool TakePaused() { const bool p = m_pausedNew; m_pausedNew = false; return p; }   // true once per message
     const SearchPause& Pause() const { return m_pause; }
@@ -113,7 +157,7 @@ public:
     void SetReplayConsent(bool consent) { m_replayConsent = consent; }
     bool TakeStart(MatchStart* out);              // true once per match.start
     bool StartPending() const { return m_startPending; }   // a match.start has arrived and was not taken yet (does not take it)
-    bool MatchConnected();                        // game connected: sends match.connected (non-custom)
+    bool MatchConnected();                        // game connected: sends match.connected (custom: perGame = no limit of games)
     bool MatchAbort(const std::string& reason, const std::string& detail = std::string());   // "quit" / "self": sends match.abort and returns to Connected
     bool MatchLeave();                            // quit between two games ("match.leave"): only the finished games count. Returns to Connected
     int GamesSettled() const { return m_gamesSettled; }   // the last game the server has settled in this match (both reports arrived)
@@ -125,6 +169,15 @@ public:
 
 private:
     void NoteProfile(const json::Value& v);
+    void EndInvite(InviteOutcome outcome);   // None = nothing to tell
+    void SendInviteAnswer(const std::string& fromId, bool accept);
+    std::string EndpointField() const;       // ,"endpoint":{...} or empty
+    InviteState m_invite = InviteState::None;
+    std::string m_inviteId, m_inviteName;
+    uint64_t m_inviteDeadlineMs = 0;
+    bool m_inviteAlert = false;
+    InviteOutcome m_inviteOutcome = InviteOutcome::None;
+    std::string m_inviteOutcomeName;
     SessionPhase m_phase = SessionPhase::Offline;
     std::string m_mode;
     uint64_t m_queuedAtMs = 0;
@@ -136,6 +189,8 @@ private:
     SearchPause m_pause;
     bool m_pausedNew = false;
     std::string m_notice;
+    std::string m_carriedNotice;
+    uint64_t m_carriedAtMs = 0;
     bool m_matchReady = false;
     bool m_alert = false;
     bool m_abortOnStart = true;
@@ -152,6 +207,7 @@ private:
     int m_myPoints = 0, m_pointsDelta = 0, m_myTier = -1;
     std::string m_resultLine;
     std::vector<std::string> m_newTitles;   // 称号の id: game.result / match.result の newTitles（サーバーは1度しか知らせない）。取り出すまで、ためる
+    bool m_friendsChanged = false;
     std::vector<std::string> m_outbox;
 };
 }

@@ -157,8 +157,10 @@ bool PostJson(const std::string& url, const std::string& token, const std::strin
     return true;
 }
 
-// POST (JSON) without a token; returns the whole response body. https is verified TLS, plain http only for loopback.
-bool PostJsonForBody(const std::string& url, const std::string& json, std::string* body, std::string* error, const std::string& token = std::string())
+// JSON request (POST unless method says otherwise, token optional); returns the whole response body. https is verified TLS, plain http only for loopback.
+// True on HTTP 200. body and status are filled for a refusal too (status 0 = no answer).
+bool PostJsonForBody(const std::string& url, const std::string& json, std::string* body, std::string* error, const std::string& token = std::string(),
+    const char* method = "POST", int* status = nullptr)
 {
     const size_t schemeEnd = url.find("://");
     if (schemeEnd == std::string::npos) { *error = "bad url"; return false; }
@@ -174,7 +176,7 @@ bool PostJsonForBody(const std::string& url, const std::string& json, std::strin
     netplay::tls::SecureSocket sock;
     std::string err;
     if (!sock.Connect(host, port, tls, kConnectTimeoutMs, &err)) { *error = err; return false; }
-    std::string req = "POST " + path + " HTTP/1.1\r\nHost: " + hostPort + "\r\nUser-Agent: EFZRankMod/0.1\r\nAccept-Encoding: identity\r\n";
+    std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: " + hostPort + "\r\nUser-Agent: EFZRankMod/0.1\r\nAccept-Encoding: identity\r\n";
     if (!token.empty()) { req += "Authorization: Bearer " + token + "\r\n"; }
     req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
     if (!sock.WriteAll(reinterpret_cast<const uint8_t*>(req.data()), req.size(), &err)) { *error = err; return false; }
@@ -193,10 +195,11 @@ bool PostJsonForBody(const std::string& url, const std::string& json, std::strin
     if (end == std::string::npos) { *error = "bad response"; return false; }
     std::string head = raw.substr(0, end);
     std::string b = raw.substr(end + 4);
-    if (raw.compare(9, 3, "200") != 0) { *error = "http " + raw.substr(9, 3); return false; }
     for (char& ch : head) { ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); }
     if (head.find("transfer-encoding: chunked") != std::string::npos) { b = DecodeChunked(b); }
     *body = std::move(b);
+    if (status != nullptr) { *status = std::atoi(raw.substr(9, 3).c_str()); }
+    if (raw.compare(9, 3, "200") != 0) { *error = "http " + raw.substr(9, 3); return false; }
     return true;
 }
 
@@ -356,6 +359,7 @@ bool ParseProfileDetail(const std::string& body, ProfileDetail* out)
             RecentMatch m;
             m.mode = item.StringOr("mode");
             m.opponent = item.StringOr("opponent");
+            { const std::string oid = item.StringOr("opponentId"); if (IdOk(oid)) { m.opponentId = oid; } }
             m.result = item.StringOr("result");
             const json::Value* score = item.Find("score");
             if (score != nullptr && score->IsObject()) { m.scoreMe = AsInt(*score, "me"); m.scoreOpp = AsInt(*score, "opp"); }
@@ -590,6 +594,102 @@ bool PostGameResult(const std::string& serverUrl, const std::string& token, cons
     const std::string body = "{\"game_no\":" + std::to_string(gameNo) + ",\"winner\":\"" + winner + "\",\"host_char\":" + charJson(hostChar) + ",\"guest_char\":" + charJson(guestChar) + ",\"replay_hash\":null}";
     return PostJson(serverUrl + "/matches/" + matchId + "/games", token, body, err);
 }
+
+namespace
+{
+// person = { id, name, rank: {tier,name,points} | null, title, titleChar, titleYears } plus presence / since / at. A bad id drops the row.
+bool ParsePeople(const json::Value* list, std::vector<Person>* out)
+{
+    if (list == nullptr || !list->IsArray()) { return false; }
+    out->clear();
+    for (const json::Value& item : list->array)
+    {
+        if (!item.IsObject()) { return false; }
+        Person p;
+        p.id = item.StringOr("id");
+        if (!IdOk(p.id)) { continue; }
+        p.name = item.StringOr("name");
+        p.rank = ParseRankInfo(item);
+        p.title = ParseTitleRef(item);
+        const std::string pr = item.StringOr("presence");
+        if (pr == "in_match" || pr == "searching" || pr == "online" || pr == "offline") { p.presence = pr; }
+        p.at = static_cast<long long>(item.NumberOr("since", item.NumberOr("at", 0.0)));
+        out->push_back(std::move(p));
+    }
+    return true;
+}
+
+// One list request. method GET / PUT / DELETE; path under the server url.
+ApiResult Call(const char* method, const std::string& serverUrl, const std::string& path, const std::string& token, std::string* body)
+{
+    ApiResult r;
+    if (!UrlOk(serverUrl, &r.error)) { return r; }
+    if (token.empty()) { r.error = "not registered"; return r; }
+    std::string got;
+    r.ok = PostJsonForBody(serverUrl + path, std::string(), &got, &r.error, token, method, &r.status);
+    json::Value root;
+    if (json::Parse(got, &root) && root.IsObject())
+    {
+        r.code = root.StringOr("error");
+        r.state = root.StringOr("state");
+    }
+    if (body != nullptr) { *body = std::move(got); }
+    return r;
+}
+
+ApiResult Change(const char* method, const std::string& serverUrl, const std::string& list, const std::string& token, const std::string& id)
+{
+    if (!IdOk(id)) { ApiResult r; r.error = "invalid id"; return r; }
+    return Call(method, serverUrl, list + id, token, nullptr);
+}
+}
+
+bool ParseFriends(const std::string& body, FriendList* out)
+{
+    json::Value root;
+    if (out == nullptr || !json::Parse(body, &root) || !root.IsObject()) { return false; }
+    FriendList f;
+    if (!ParsePeople(root.Find("friends"), &f.friends) || !ParsePeople(root.Find("incoming"), &f.incoming) || !ParsePeople(root.Find("outgoing"), &f.outgoing)) { return false; }
+    const json::Value* limits = root.Find("limits");
+    if (limits != nullptr && limits->IsObject())
+    {
+        f.maxFriends = static_cast<int>(limits->NumberOr("friends", f.maxFriends));
+        f.maxOutgoing = static_cast<int>(limits->NumberOr("outgoing", f.maxOutgoing));
+    }
+    *out = std::move(f);
+    return true;
+}
+
+bool ParseBlocks(const std::string& body, std::vector<Person>* out)
+{
+    json::Value root;
+    if (out == nullptr || !json::Parse(body, &root) || !root.IsObject()) { return false; }
+    std::vector<Person> v;
+    if (!ParsePeople(root.Find("blocks"), &v)) { return false; }
+    *out = std::move(v);
+    return true;
+}
+
+bool FetchFriends(const std::string& serverUrl, const std::string& token, FriendList* out, int* status)
+{
+    std::string body;
+    const ApiResult r = Call("GET", serverUrl, "/me/friends", token, &body);
+    if (status != nullptr) { *status = r.status; }
+    return r.ok && ParseFriends(body, out);
+}
+
+bool FetchBlocks(const std::string& serverUrl, const std::string& token, std::vector<Person>* out, int* status)
+{
+    std::string body;
+    const ApiResult r = Call("GET", serverUrl, "/me/blocks", token, &body);
+    if (status != nullptr) { *status = r.status; }
+    return r.ok && ParseBlocks(body, out);
+}
+
+ApiResult PutFriend(const std::string& serverUrl, const std::string& token, const std::string& id) { return Change("PUT", serverUrl, "/me/friends/", token, id); }
+ApiResult DeleteFriend(const std::string& serverUrl, const std::string& token, const std::string& id) { return Change("DELETE", serverUrl, "/me/friends/", token, id); }
+ApiResult PutBlock(const std::string& serverUrl, const std::string& token, const std::string& id) { return Change("PUT", serverUrl, "/me/blocks/", token, id); }
+ApiResult DeleteBlock(const std::string& serverUrl, const std::string& token, const std::string& id) { return Change("DELETE", serverUrl, "/me/blocks/", token, id); }
 
 bool FetchStats(const std::string& serverUrl, ServerStats* out)
 {

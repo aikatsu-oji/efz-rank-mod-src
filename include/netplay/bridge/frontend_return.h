@@ -100,6 +100,7 @@ bool HasPendingReturn();
 bool IsReturningToFrontend();
 bool ConsumeTitleContinuation(ReturnOwner* ownerOut, ReturnTarget* targetOut);
 const char* CurrentStateName();
+int CurrentStateNumber();   // ReturnState の番号
 bool HasNetplayMenuContinuationPending();
 bool HasConsumedNetplayMenuContinuation();
 void ResetConsumedContinuationLatch();

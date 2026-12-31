@@ -14,8 +14,10 @@
 #include "netplay/hooks/internal/shared.h"
 #include "netplay/core/ranked_match.h"
 #include "netplay/core/key_ini.h"
+#include "netplay/core/input_utils.h"
 #include "netplay/core/options_keybinds.h"
 #include "netplay/core/panel_hotkey.h"
+#include "netplay/bridge/async_hosting.h"
 #include "netplay/bridge/frontend_return.h"
 #include "netplay/bridge/gameplay_exit_recovery.h"
 #include "netplay/bridge/takeover_internal.h"
@@ -28,10 +30,15 @@
 #include "ranked/between_sync.h"
 #include "ranked/news.h"
 #include "netplay/core/lobby_client.h"
+#if EFZ_LOBBY_DEMO
+#include "netplay/core/lobby_client.h"
+#include "netplay/core/lobby_demo.h"
+#endif
 #include "ranked/exit_safe_thread.h"
 #include "ranked/rank_api.h"
 #include "ranked/rank_config.h"
 #include "ranked/ranked_guard.h"
+#include "ranked/netplay_hold.h"
 #include "ranked/ranked_session.h"
 #include "ranked/titles.h"
 #include "ranked/udp_bridge.h"
@@ -59,6 +66,10 @@
 #include <fstream>
 #include <mutex>
 #include <thread>
+#include "ranked/custom_invite.h"
+#include "ranked/friends.h"
+#include "ranked/origin_return.h"
+#include "netplay/hooks/origin_return.h"
 #include <vector>
 
 namespace netplay::ranked_menu
@@ -117,6 +128,7 @@ bool g_wantRanked = false;                  // スイッチの設定。探し始
 bool g_wantFree = false;
 bool g_autoAccept = true;                   // 成立したら、確認せずに承諾する（既定は、承諾する。設定画面の「対戦相手確認」で、確認するように変えられる）
 bool g_uploadReplays = false;               // リプレイの送信に同意する（探すたびに、サーバーへ申告する。両者が同意した試合だけ、サーバーに残る）
+bool g_returnTraining = true;                // トレーニング中に対戦が決まったら、終わったあと、元のトレーニングへ戻す
 bool g_searchConsent = false;               // いま探している（queue.join した）ときに申告した同意
 bool g_settingsLoaded = false;
 std::atomic<bool> g_exitRecoveryPending{false};   // 試合が終わった: 画面を戻す復帰を、ゲームの更新が終わった直後に始める
@@ -150,7 +162,7 @@ std::string CharKeyFromServerName(const std::string& n)
 
 void SaveSettings()
 {
-    if (!ranked::SaveModSettings(g_autoAccept, g_uploadReplays, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv(), (g_charKey.empty() && g_charCleared) ? std::string("none") : g_charKey))
+    if (!ranked::SaveModSettings(g_autoAccept, g_uploadReplays, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv(), (g_charKey.empty() && g_charCleared) ? std::string("none") : g_charKey, g_returnTraining))
     {
         mod::Log("ranked_menu: could not save the settings");
     }
@@ -167,10 +179,6 @@ void SetWantFromMode(const std::string& m)
     g_wantFree = (m == "free" || m == "both");
 }
 
-std::string SearchLabel(const std::string& m)
-{
-    return m == "both" ? "RANKED + FREE" : m == "free" ? "FREE" : "RANKED";
-}
 // リザルトに「探索もやめる」を出すか: 対戦のあと、探し直すことになっている（スイッチが ON）とき
 bool CanStopSearchLocked() { return std::getenv("EFZ_PREVIEW_BETWEEN") != nullptr || !WantMode().empty(); }
 std::string g_pendingMode;                  // つながったら、すぐ探す（"ranked" / "free"）
@@ -209,7 +217,7 @@ bool LauncherOwned()
     return s_owned;
 }
 std::atomic<bool> g_registerPromptPending{false};   // RANKED / FREE MATCH を押した。設定が読めたとき、未登録なら、名前の入力窓を出す
-int g_panelSel = 0;                         // 0: Ranked Match / 1: Free Match / 2: Auto Accept / 3: Upload Replays
+int g_panelSel = 0;                         // 0: Ranked Match / 1: Free Match / 2: Auto Accept / 3: Upload Replays / 4: Return to Training
 std::string g_panelHotkey = netplay::panel_hotkey::kDefault;   // 設定パネルを開くキー（efz_rank_mod.ini の [RankedPanel] Hotkey）
 ULONGLONG g_nextHotkeyLoadMs = 0;
 // コントローラーのタブ（KEY.ini の編集）
@@ -299,7 +307,7 @@ int g_subSel = 0;      // ランキング・リプレイの全画面: 選んで�
 constexpr size_t kListMax = 500;   // ランキング・プレイヤー一覧で、出す人数の上限
 int g_subCount = 0;    // その行の数（画面を作るときに更新する）
 bool g_fromMulti = false;   // チャット・バトル設定を、マルチメニューのタイルから開いた: 戻るで、マルチメニューへ戻る（閉じない）
-int g_netSel = 0;      // EFZ Network の中で選んだカード（0: ランキング / 1: リプレイ / 2: プレイヤー）
+int g_netSel = 0;      // EFZ Network の中で選んだカード（0: ランキング / 1: リプレイ / 2: プレイヤー / 3: フレンド）
 bool g_pChat = false;
 int g_chatCat = 0;                                             // チャットのタブ: 左で選んでいる分類
 int g_chatItem = -1;                                           // 右の定型文の一覧にいるとき（0〜）。分類にいるときは -1
@@ -341,12 +349,22 @@ bool g_f2Down = false;
 bool g_tabDownDlg = false;
 ranked::OfferGate g_offerGate;  // 成立を知らせる細い帯 → 確認のダイアログ → 参加する／やめる（成立ごとに、帯に戻す）
 ranked::WaitGate g_waitGate;    // 承諾したあと、相手を待つ間の取り消し（自動承諾は、Esc だけ）
-ranked::EscGuard g_escGuard;    // 帯・窓が消えた直後の Esc も、ゲームに渡さない
+ranked::EscGuard g_escGuard;    // 帯・窓が消えた直後の Esc も、ゲームに渡さない（窓のメッセージの側）
+ranked::SpectatorEsc g_spectatorEsc;   // 観戦をやめる Esc の見張り（別のスレッドから読む）
+ranked::NetplayEsc g_netplayEsc;   // 同じ（NETPLAY の画面が、自分で読む側）
+ranked::EscKey g_escKey;        // 同じ（ゲームのキーボードの読み取りの側。ゲームを終了させるのは、こちら）
+void FilterGameEsc(uint8_t* keys);
+uint64_t NowMs();
+bool FilterNetplayEsc(bool physical);
+void EscSeen() { const uint64_t now = NowMs(); g_escGuard.Seen(now); g_escKey.Seen(now); g_netplayEsc.Seen(now); }
 bool g_waitIgnoredLogged = false;
 bool g_previewOpened = false;   // 見本（PreviewOffer）の、同じ状態
-bool g_upDown = false;
-bool g_downDown = false;
-bool g_gMoveDown = false;
+ranked::ToggleKey g_dialogToggle;
+ranked::LeaveBox g_leaveBox;             // 相手がランチャーのカスタムマッチ: キャラ選択の画面の「対戦をやめる」
+bool g_leaveBoxAvailable = false;
+uint64_t g_leaveQuitMs = 0;              // 「やめる」を選んだ時刻（0 = 選んでいない）
+const bool g_previewLeave = std::getenv("EFZ_PREVIEW_LEAVE") != nullptr;   // 見本: 対戦していなくても、キャラ選択の画面に出す
+uint8_t ReadScreenIndex();
 int g_dialogSel = 0;
 // [Debug] 見本のリザルト画面（画面の確認用。対戦は無い）。値: 1 = 2人とも選択中、2 = 相手は「続ける」、3 = 相手は「やめる」、4 = 自分が「続ける」を選んで、待っている
 const bool g_previewTopRanks = std::getenv("EFZ_PREVIEW_TOP_RANKS") != nullptr;   // 見本の段位を、上位の段位にする（画像の確認用。続ける／やめるの見本は、リザルト画面でなくても出す）
@@ -366,6 +384,7 @@ uint64_t NowMs()
 }
 
 void EnsureBridgeLocked();
+bool InviteBusyLocked();   // 後ろで定義
 
 // アドレスの取得が終わったら（または、取れないと分かったら）、保留していた「探す」を出す。g_mutex を持って呼ぶこと。
 std::atomic<bool> g_restartHold{false};     // 新しい版の取り込みが済んでいて、いま再起動できる: 古い版のまま探し始めない（MaybeRestartForUpdate が決める）
@@ -393,10 +412,14 @@ bool RefuseWhilePausedLocked(const char* from)
     return true;
 }
 
+ranked::NetplayHold g_netplayHold;   // NETPLAY 側の対戦（ロビー・HOST / JOIN・観戦など）の間は、探索を休む
+
 void TrySearchLocked()
 {
+    if (g_netplayHold.Holding()) { return; }   // 終わったら、保留しているモード（g_pendingMode）で探し直す
     if (g_pendingMode.empty() || g_session.View(NowMs()).phase != ranked::SessionPhase::Connected) { return; }
     if (g_restartHold.load()) { return; }   // 再起動のあとに、新しい版で探す
+    if (InviteBusyLocked()) { return; }     // 招待の返事を待っている・返事をするところ: 終わったら、保留しているモードで探し直す
     // 設定（6）・リプレイ選択（8）の画面では、探さない（成立しても、この2つの画面からは NETPLAY メニューへ戻れず、相手を待たせて中断になる）。
     // 画面を出ると、保留しているモード（g_pendingMode）で、探し直す。
     if (ranked::LeaveScreenStuck(static_cast<int>(netplay::bridge::frontend_return::CaptureFrontendContext().rawScreen))) { return; }
@@ -511,13 +534,119 @@ DWORD g_deferredLastLogMs = 0;
 std::atomic<bool> g_matchBusy{false};
 DWORD g_startWaitSinceMs = 0;   // 成立を受けたとき、自分の宛先を取得中だったので待ち始めた時刻（0: 待っていない）
 
+ranked::NetplaySession NetplaySessionNow()
+{
+    namespace br = netplay::bridge;
+    const br::NetbridgeStatus st = br::GetStatus();
+    ranked::NetplaySession s;
+    s.phase = st.phase;
+    s.hostRole = st.role == static_cast<int>(br::NetbridgeRole::Host);
+    s.hostWaiting = br::async_host::GetState() == br::async_host::State::Hosting;
+    s.lobbyChallenge = br::async_host::Origin() == br::async_host::HostOrigin::LobbyChallenge;
+    s.ranked = br::IsRankedSession();
+    return s;
+}
+
+// ---- カスタムマッチの招待（プロフィールから申し込む・申し込まれる） ----
+struct InviteAsk { bool on = false; std::string id, name; uint64_t sinceMs = 0; };   // 申し込みを押した。接続と自分の宛先の取得を待って送る
+InviteAsk g_inviteAsk;
+std::string g_inviteMsg;              // 始まらなかった理由（閉じるまで出す。自動で消える）
+uint64_t g_inviteMsgUntilMs = 0;
+std::string g_inviteToast;            // 相手が取り消した: 下の帯で知らせるだけ
+uint64_t g_inviteToastUntilMs = 0;
+int g_inviteSel = 1;                  // 届いた申し込み: 0 = 受ける、1 = 断る
+bool g_inviteAcceptWait = false;      // 受けた。自分の宛先の取得が終わったら返事を送る
+ranked::OfferGate g_inviteGate;
+ranked::InviteScreening g_inviteScreening;   // 届いた申し込みを、フレンドの一覧で確かめている（決まるまで、何も出さない）
+bool g_inviteShown = false;            // 届いた申し込みを、画面に出した
+
+std::string InviteText(const char* key, const std::string& name)
+{
+    std::string t = netplay::i18n::Tr(key);
+    const size_t at = t.find("%s");
+    return at == std::string::npos ? t : t.replace(at, 2, name);
+}
+
+// 招待のやり取りの途中（接続を閉じない・探索を出さない・再起動しない）
+bool InviteBusyLocked()
+{
+    return g_inviteAsk.on || g_session.View(NowMs()).invite.state != ranked::InviteState::None;
+}
+
+// 画面から見た、招待の状態。届いた申し込みは、出すと決まるまで、無いものとして扱う
+ranked::InviteView InviteShownLocked()
+{
+    ranked::InviteView iv = g_session.View(NowMs()).invite;
+    return iv.state == ranked::InviteState::Incoming && !g_inviteShown ? ranked::InviteView() : iv;
+}
+
+// 招待の窓（返事待ち・届いた申し込み・結果）を出すか。ランク・フリーの成立や対戦が先
+bool InviteUiLocked()
+{
+    const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
+    if (ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted || ph == ranked::SessionPhase::Starting || ph == ranked::SessionPhase::Playing
+        || netplay::ranked_match::Active()) { return false; }
+    return g_inviteAsk.on || InviteShownLocked().state != ranked::InviteState::None || !g_inviteMsg.empty();
+}
+
+void ShowInviteMessageLocked(const std::string& text)
+{
+    g_inviteMsg = text;
+    g_inviteMsgUntilMs = NowMs() + 8000;
+    g_inviteGate.Reset(NowMs());
+    g_inviteGate.OpenNow(NowMs());
+}
+
+// NETPLAY 側の対戦が始まったら、探索をやめる。終わって落ち着いたら、同じモードで探し直す。スイッチ（g_want*）は変えない。
+// 自動承諾・確認の表示・開始より前（届いた知らせを読んだ直後）に呼ぶこと。
+void UpdateNetplayHoldLocked()
+{
+    namespace br = netplay::bridge;
+    using Act = ranked::NetplayHold::Act;
+    const br::NetbridgeStatus st = br::GetStatus();
+    const ranked::NetplaySession s = NetplaySessionNow();
+    const bool returning = g_exitRecoveryPending.load() || br::recovery::IsGameplayExitRecoveryInProgress()
+        || br::recovery::HasPendingGameplayExitMenuEntry() || br::frontend_return::IsReturningToFrontend();
+    const ranked::SessionView v = g_session.View(NowMs());
+    const Act act = g_netplayHold.Update(NowMs(), s, v.phase, g_haveDeferredBegin || netplay::ranked_match::Active(), returning);
+    switch (act)
+    {
+    case Act::None:
+        return;
+    case Act::LeaveQueue:
+        g_pendingMode = v.phase == ranked::SessionPhase::Queued ? v.searchMode : WantMode();
+        g_session.LeaveQueue();
+        mod::Log("ranked_menu: a NETPLAY session is on (phase=%d role=%d challenge=%d) - pausing the search (%s)", st.phase, st.role,
+                 s.hostWaiting && s.lobbyChallenge ? 1 : 0, g_pendingMode.empty() ? "off" : g_pendingMode.c_str());
+        return;
+    case Act::Decline:
+    case Act::Abort:
+        // NETPLAY 側が先に始まっている: ランクマのほうを、すぐ断る。相手の辞退などと行き違うと、サーバーがこちらを列へ戻すので、列からも抜ける
+        if (act == Act::Decline) { g_session.Decline(); }
+        else { g_session.MatchAbort("quit", "netplay_session"); }
+        g_session.LeaveQueue();
+        (void)g_session.TakeAlert();   // 成立の音は鳴らさない
+        g_pendingMode = WantMode();
+        mod::Log("ranked_menu: a match offer arrived during a NETPLAY session (phase=%d) - %s it", st.phase, act == Act::Decline ? "declining" : "leaving");
+        return;
+    case Act::Resume:
+        // 休んでいる間は、NAT の対応を保っていない: 橋を作り直して、自分の宛先を調べ直す
+        if (v.phase == ranked::SessionPhase::Connected) { DestroyBridgeLocked(); }
+        if (g_pageOpen || g_panelOpen) { g_pendingMode.clear(); }   // 設定を開いている間は、探さない（閉じるときに、設定どおり探す）
+        mod::Log("ranked_menu: the NETPLAY session is over - the search may resume (switch %s)", WantMode().empty() ? "off" : WantMode().c_str());
+        return;
+    }
+}
+
 void DriveMatchLocked()
 {
     namespace fr = netplay::bridge::frontend_return;
     {
         const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
         g_matchBusy = g_haveDeferredBegin || ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted || ph == ranked::SessionPhase::Starting;
-        netplay::bridge::SetRankedMatchBusy(g_matchBusy.load() || netplay::ranked_match::Active());   // the NETPLAY menu may not start its own session meanwhile (refreshed every tick; expires by itself)
+        const ranked::InviteState inv = g_session.View(NowMs()).invite.state;
+        const bool inviting = g_inviteAsk.on || inv == ranked::InviteState::Waiting || inv == ranked::InviteState::Answered;
+        netplay::bridge::SetRankedMatchBusy(g_matchBusy.load() || netplay::ranked_match::Active() || inviting);   // the NETPLAY menu may not start its own session meanwhile (refreshed every tick; expires by itself)
     }
     {
         // 探している最中に、設定・リプレイ選択の画面へ移ったら、探すのをいったんやめる（出ると、TrySearchLocked が、同じモードで探し直す）。
@@ -563,6 +692,7 @@ void DriveMatchLocked()
         const bool onTitleFamily = ctx.screen == fr::ScreenId::Title;
         mod::Log("ranked_menu: match start - screen before the match: %s (screen=%d)",
                  g_cameFromNetplayMenu ? "netplay menu" : (onTitleFamily ? "title" : "game"), static_cast<int>(ctx.screen));
+        netplay::origin_return::OnMatchStart(!g_cameFromNetplayMenu && !onTitleFamily);   // トレーニングで探していたなら、戻るために控える
         if (g_bridge == nullptr)
         {
             g_session.MatchAbort("self", "no_bridge");
@@ -578,6 +708,7 @@ void DriveMatchLocked()
             p.peerHost = ms.peerHost;
             p.peerPort = ms.peerPort;
             p.relayKey = ms.relayKey;
+            p.custom = ms.custom;
             p.nickname = g_playerName;
             p.serverUrl = g_serverUrl;
             p.token = g_token;
@@ -666,7 +797,9 @@ void DriveMatchLocked()
                      fr2::CurrentStateName(), fr2::IsReturningToFrontend() ? 1 : 0, fr2::HasPendingReturn() ? 1 : 0,
                      netplay::hooks::IsNetplayMenuActive() ? 1 : 0, trial::runtime::SelectPending() ? 1 : 0, trial::runtime::AwaitingBattle() ? 1 : 0,
                      static_cast<unsigned long>(GetTickCount() - g_deferredSinceMs));
-            g_session.MatchAbort("self", g_bridge == nullptr ? "leave_bridge_gone" : "leave_game_screen_timeout");
+            g_session.MatchAbort("self", g_bridge == nullptr ? std::string("leave_bridge_gone")
+                : ranked::LeaveTimeoutDetail(g_deferredStartRaw, static_cast<unsigned>(now.rawScreen), fr2::CurrentStateNumber(), fr2::IsReturningToFrontend(), fr2::HasPendingReturn(),
+                                             netplay::hooks::IsNetplayMenuActive(), trial::runtime::SelectPending() || trial::runtime::AwaitingBattle()));
         }
     }
     netplay::ranked_match::Tick();
@@ -694,6 +827,7 @@ void DriveMatchLocked()
         }
         g_matchBegun = false;
         g_leaveRequested = false;   // 次の対戦のために、戻す
+        netplay::origin_return::RequestRestore("match ended");   // 控えがあれば、元のトレーニングへ
         if (g_stopSearchPressed)
         {
             g_stopSearchPressed = false;
@@ -720,7 +854,7 @@ void DriveMatchLocked()
             g_session.Reset();
         }
     }
-    else if (g_bridge != nullptr && g_endpointState.load() == 2 && g_session.View(NowMs()).phase == ranked::SessionPhase::Queued
+    else if (g_bridge != nullptr && g_endpointState.load() == 2 && (g_session.View(NowMs()).phase == ranked::SessionPhase::Queued || InviteBusyLocked())
         && NowMs() - g_lastKeepaliveMs >= 10000)
     {
         g_lastKeepaliveMs = NowMs();
@@ -763,7 +897,7 @@ void TickFromGameLoop()
         if (!g_mutex.try_lock()) { return; }
         startFetch = HandlePanelKeysLocked();
         if (netplay::ranked_match::ResultHeld() || (!g_autoAccept && g_session.View(NowMs()).phase == ranked::SessionPhase::Found)
-            || (!g_waitGate.Automatic() && g_session.View(NowMs()).phase == ranked::SessionPhase::Accepted)) { HandleDialogKeysLocked(); }   // 「続ける／やめる」・成立の確認: 短く押したキーを、取りこぼさない
+            || InviteUiLocked() || g_leaveBoxAvailable || g_leaveBox.Masks() || (!g_waitGate.Automatic() && g_session.View(NowMs()).phase == ranked::SessionPhase::Accepted)) { HandleDialogKeysLocked(); }   // 「続ける／やめる」・成立の確認: 短く押したキーを、取りこぼさない
         g_mutex.unlock();
     }
     if (startFetch) { StartFetch(); }
@@ -800,6 +934,8 @@ void __fastcall HookedProcessInput(int* gameSystem, void* /*edx*/)
                     mod::Log("ranked_menu: pad-to-key synthesis: trying (first input frame, inputManager=0x%08X)", static_cast<unsigned>(im));
                     netplay::key_ini::SetSynthLogger([](int p, int s, int dik, bool down) { SYSTEMTIME st = {}; GetLocalTime(&st); mod::Log("ranked_menu: pad-to-key P%d slot=%d dik=0x%02X %s at %02d:%02d:%02d.%03d", p + 1, s, dik, down ? "down" : "up", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds); });
                 }
+                netplay::key_ini::SetEscHandler(&FilterGameEsc, &InputBlocked);
+                netplay::input::SetEscapeFilter(&FilterNetplayEsc);
                 const bool ok = netplay::key_ini::InstallKeyboardSynth(im);
                 if (ok) { s_synthTried = true; mod::Log("ranked_menu: pad-to-key synthesis installed"); }
                 else if (!s_failLogged) { s_failLogged = true; mod::Log("ranked_menu: pad-to-key synthesis not installed yet (keyboard device missing) - retrying every frame"); }
@@ -909,6 +1045,7 @@ void __fastcall HookedProcessInput(int* gameSystem, void* /*edx*/)
     // キャラクター選択や対戦に入ると、止まってしまい、試合の結果が、サーバーに届かない。ゲームの入力の更新は、
     // どの画面でも毎フレーム動くので、対戦中で、BackgroundTick が止まっているときだけ、ここから動かす。
     // 対戦中だけでなく、トレーニングなど、ほかの画面でも動かす（F4 で、どの画面からでも設定パネルを開くため）。
+    netplay::origin_return::InputTick(gameSystem);   // 対戦のあと、元のトレーニングへ戻す（試作）
     trial::launch::InputTick(gameSystem);   // コンボトライアル: お題を決めたあと、対戦画面まで進める（入力の差し替え）
     TickFromGameLoop();
 }
@@ -1087,18 +1224,15 @@ void HandleDialogKeysLocked()
     const PadState pad = fg ? ReadPad() : PadState();
     const bool ok = key(VK_RETURN) || key('Z') || gi.ok || pad.a;
     const bool no = key('X') || pad.b;   // 取り消し: キーボードの X、パッドの B。ゲームのキー設定の「中」には従わない（割り当てによっては、パッドの X になってしまうため）
-    // 2つのボタンの切り替えは、上下のどちらでも。ゲームの入力は、向きの区別なく（move）、拾う
-    const bool upAny = up || gi.up || pad.up, downAny = down || gi.down || pad.down;
-    const bool moveG = gi.move || pad.left || pad.right;
-    const bool eMoveG = moveG && !g_gMoveDown;
-    g_gMoveDown = moveG;
-    const bool eF2 = f2 && !g_f2Down, eUp = (upAny && !g_upDown) || eMoveG, eDown = downAny && !g_downDown;
+    // 2つのボタンの切り替えは、どの向きでも。同じキーが、矢印とゲームの入力の両方で届くので、まとめて 1 つに数える
+    const bool toggle = g_dialogToggle.Update(NowMs(), up || down || key(VK_LEFT) || key(VK_RIGHT) || gi.move || gi.up || gi.down || pad.up || pad.down || pad.left || pad.right);
+    const bool eF2 = f2 && !g_f2Down;
     const bool tabNow = key(VK_TAB) || pad.rb;
     const bool eTab = tabNow && !g_tabDownDlg;
     g_tabDownDlg = tabNow;
     if (g_previewOffer && eTab) { g_previewOpened = !g_previewOpened; }
     const bool escDlg = g_escDialog.exchange(false);   // Esc は、ダイアログの「キャンセル」と同じ
-    g_f2Down = f2; g_upDown = upAny; g_downDown = downAny;
+    g_f2Down = f2;
     const bool previewBetween = g_previewBetween != 0 && !netplay::ranked_match::PreviewReleased() && (netplay::ranked_match::ResultHeld() || (g_previewTopRanks && !g_panelOpen));
     const bool finalCard = netplay::ranked_match::FinalOpen() && netplay::ranked_match::ResultHeld();
     if (netplay::ranked_match::BetweenGames() || previewBetween || finalCard)
@@ -1215,6 +1349,57 @@ void HandleDialogKeysLocked()
     g_betweenMe.clear();
     const ranked::SessionView v = g_session.View(NowMs());
     const ranked::SessionPhase phase = v.phase;
+    {
+        // この PC の入力だけを見る（ゲームの入力欄には、相手の入力も入っている）。ゲームへ渡さないのは、通信に乗る前で行う（ResultFrame）
+        g_leaveBoxAvailable = ReadScreenIndex() == 1
+            && (g_previewLeave || (phase == ranked::SessionPhase::Playing && netplay::ranked_match::OpponentCannotAsk()));
+        bool lu = false, ld = false, lo = false;
+        netplay::key_ini::LocalMenuKeys(&lu, &ld, &lo);
+        const bool move = up || down || key(VK_LEFT) || key(VK_RIGHT) || pad.up || pad.down || pad.left || pad.right || (fg && (lu || ld));
+        const ranked::LeaveBox::Act act = g_leaveBox.Update(NowMs(), g_leaveBoxAvailable || g_leaveQuitMs != 0, key(VK_TAB) || pad.back, escDlg, move,
+                                                            key(VK_RETURN) || key('Z') || pad.a || (fg && lo), no);
+        netplay::ranked_match::MaskForLeaveBox(g_leaveBox.Masks());
+        if (act == ranked::LeaveBox::Act::Open) { mod::Log("ranked_menu: quit box opened on the character select"); }
+        if (act == ranked::LeaveBox::Act::Close) { mod::Log("ranked_menu: quit box closed - the match goes on"); }
+        if (act == ranked::LeaveBox::Act::Quit) { mod::Log("ranked_menu: quit box - QUIT"); if (!g_previewLeave) { g_leaveQuitMs = NowMs(); g_leaveRequested = true; } }
+        if (g_leaveQuitMs != 0)
+        {
+            // 終わった本が、サーバーで確定してから伝える（先に伝えると、その 1 本が数えられない）。待つのは 6 秒まで
+            int mine = 0, theirs = 0;
+            netplay::ranked_match::BetweenScore(&mine, &theirs);
+            const uint64_t waited = NowMs() - g_leaveQuitMs;
+            const bool settled = netplay::ranked_match::ResultsPosted() && g_session.GamesSettled() >= mine + theirs;
+            if (phase != ranked::SessionPhase::Playing) { g_leaveQuitMs = 0; }
+            else if (settled || waited >= 6000)
+            {
+                mod::Log("ranked_menu: quit box - leaving (settled=%d waited=%dms)", settled ? 1 : 0, static_cast<int>(waited));
+                if (!settled || !g_session.MatchLeave()) { g_session.MatchAbort("quit", "quit_char_select"); }
+                g_leaveQuitMs = 0;
+            }
+        }
+        if (g_leaveBox.Masks()) { return; }
+    }
+    if (InviteUiLocked())
+    {
+        const ranked::InviteState st = InviteShownLocked().state;
+        bool lu = false, ld = false, lo = false;
+        netplay::key_ini::LocalMenuKeys(&lu, &ld, &lo);
+        const ranked::OfferGate::Act act = g_inviteGate.Update(NowMs(), eTab, escDlg, ok || (fg && lo), no);
+        if (!g_inviteGate.Opened() || g_inviteAcceptWait || st == ranked::InviteState::Answered) { return; }
+        const bool yes = act == ranked::OfferGate::Act::Ok, refuse = act == ranked::OfferGate::Act::No;
+        if (st == ranked::InviteState::Incoming)
+        {
+            if (g_inviteGate.Ready() && toggle) { g_inviteSel = 1 - g_inviteSel; }
+            if (yes && g_inviteSel == 0) { mod::Log("ranked_menu: custom invite - accepted"); g_inviteAcceptWait = true; }
+            else if (refuse || yes) { mod::Log("ranked_menu: custom invite - refused by input"); g_session.RespondInvite(false, NowMs()); }
+        }
+        else if (yes || refuse)
+        {
+            if (g_inviteAsk.on || st == ranked::InviteState::Waiting) { mod::Log("ranked_menu: custom invite - cancelled by input"); g_inviteAsk = InviteAsk(); g_session.CancelInvite(); }
+            else { g_inviteMsg.clear(); }
+        }
+        return;
+    }
     if (phase == ranked::SessionPhase::Found)
     {
         if (v.offer.matchId != g_dialogMatchId)
@@ -1239,7 +1424,7 @@ void HandleDialogKeysLocked()
         const ranked::OfferGate::Act act = g_offerGate.Update(NowMs(), eTab || eF2, escDlg, ok || (fg && lo), no);
         if (act == ranked::OfferGate::Act::Open) { mod::Log("ranked_menu: offer window opened by %s", eTab ? "tab" : "confirm"); return; }
         if (!g_offerGate.Opened()) { return; }
-        if (g_offerGate.Ready() && (eUp || eDown)) { g_dialogSel = 1 - g_dialogSel; }
+        if (g_offerGate.Ready() && toggle) { g_dialogSel = 1 - g_dialogSel; }
         const bool yes = act == ranked::OfferGate::Act::Ok, refuse = act == ranked::OfferGate::Act::No;
         if (yes && g_dialogSel == 0)
         {
@@ -1805,9 +1990,85 @@ struct RankView
 };
 RankView g_rv;
 
+// ---- フレンド / ブロック（サーバーに API があるときだけ、入り口を出す。古いサーバーは 404） ----
+struct FriendsData
+{
+    ranked::FriendSupport support = ranked::FriendSupport::Unknown;
+    ranked::FriendList f;
+    std::vector<ranked::Person> blocks;
+    bool loading = false, loaded = false, failed = false, acting = false;
+    long long fetchedAt = 0, startedAt = 0;
+    std::string note, token;   // token: 読んだときのアカウント（変わったら、捨てる。表示・記録しない）
+};
+FriendsData g_fr;
+ranked::FriendCursor g_frCur;
+ranked::ProfileBar g_pbar;
+
+// 一覧が古ければ、読み直す。g_mutex を持って呼ぶこと
+void FriendsEnsureLocked(long long maxAgeMs)
+{
+    if (g_token.empty() || g_serverUrl.empty()) { return; }
+    if (g_fr.token != g_token) { g_fr = FriendsData(); g_fr.token = g_token; }
+    if (g_fr.loading) { return; }
+    const long long now = NowMs();
+    if (g_fr.fetchedAt != 0 && now - g_fr.fetchedAt < maxAgeMs) { return; }
+    g_fr.loading = true;
+    g_fr.startedAt = now;
+    const std::string url = g_serverUrl, token = g_token;
+    std::thread([=]() {
+        ranked::FriendList f; std::vector<ranked::Person> blocks; int status = 0;
+        const bool okF = ranked::FetchFriends(url, token, &f, &status);
+        const bool okB = status == 200 && ranked::FetchBlocks(url, token, &blocks);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_fr.token != token) { return; }
+        g_fr.loading = false;
+        g_fr.fetchedAt = NowMs();
+        g_fr.support = ranked::NextSupport(g_fr.support, status);
+        g_fr.failed = !(okF && okB);
+        if (okF && okB) { g_fr.f = std::move(f); g_fr.blocks = std::move(blocks); g_fr.loaded = true; }
+        else if (status != 404) { mod::Log("ranked_menu: friend lists failed (http %d)", status); }
+    }).detach();
+}
+
+void FriendsActLocked(ranked::FriendAction action, const std::string& id)
+{
+    if (g_fr.acting || g_token.empty()) { return; }
+    g_fr.acting = true;
+    g_fr.note.clear();
+    const std::string url = g_serverUrl, token = g_token;
+    std::thread([=]() {
+        const ranked::ApiResult r = ranked::RunFriendAction(url, token, action, id);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_fr.token != token) { return; }
+        g_fr.acting = false;
+        if (!r.ok) { g_fr.note = netplay::i18n::Tr(ranked::FriendErrorText(r.code)); mod::Log("ranked_menu: friend action failed (http %d %s)", r.status, r.code.c_str()); }
+        g_fr.fetchedAt = 0;   // 一覧を読み直す
+        FriendsEnsureLocked(0);
+    }).detach();
+}
+
+// 相手のプロフィールに、ボタンを出せるか
+bool ProfileButtonsLocked()
+{
+    return g_multi == 4 && (g_panelTab == 3 || g_panelTab == 6 || g_panelTab == 8) && g_rv.active && !g_rv.busy && !g_rv.failed
+        && g_fr.support == ranked::FriendSupport::Yes && g_fr.loaded && g_fr.token == g_token
+        && !(g_snap.haveMe && g_rv.id == g_snap.me.id);
+}
+
+// 「カスタムマッチを申し込む」を押せない理由
+ranked::InviteRefusal InviteRefusalLocked()
+{
+    const bool me = g_snap.haveMe && g_rv.id == g_snap.me.id;
+    const bool netplayOn = g_netplayHold.Holding() || ranked::HoldsSearch(NetplaySessionNow());
+    return ranked::RefuseInvite(me, ranked::RelationOf(g_fr.f, g_fr.blocks, g_rv.id), g_rv.det.presence, g_session.View(NowMs()).phase, netplayOn);
+}
+
 void OpenRankViewLocked(const std::string& id)
 {
     if (id.empty()) { return; }
+    g_pbar = ranked::ProfileBar();
+    g_fr.note.clear();
+    FriendsEnsureLocked(5000);
     g_rv = RankView();
     g_rv.active = true; g_rv.busy = true; g_rv.id = id; g_rv.backSel = g_subSel;
     static unsigned s_rvSeq = 0;
@@ -1856,6 +2117,55 @@ void BuildRankViewSub(DialogInfo* p)
         p->header = Tr("Profile");
         p->subRows.clear(); p->subCard.clear();
         g_subCount = 0;
+        FriendsEnsureLocked(30000);
+        if (ProfileButtonsLocked())
+        {
+            const ranked::Relation rel = ranked::RelationOf(g_fr.f, g_fr.blocks, g_rv.id);
+            const std::vector<ranked::FriendAction> acts = ranked::ActionsFor(rel);
+            if (g_pbar.sel >= static_cast<int>(acts.size())) { g_pbar.sel = 0; }
+            for (size_t i = 0; i < acts.size(); ++i)
+            {
+                p->profBtns.push_back(Tr(ranked::ActionLabel(acts[i], false)));
+                if (acts[i] == ranked::FriendAction::Block) { p->profDangerIdx = static_cast<int>(i); }
+            }
+            const ranked::InviteRefusal refusal = InviteRefusalLocked();
+            const bool onInvite = g_pbar.focused && !g_pbar.confirm && g_pbar.onInvite;
+            p->profInvite = Tr("Invite to a custom match");
+            p->profInviteOff = refusal != ranked::InviteRefusal::None;
+            p->profInviteSel = onInvite;
+            p->profBtnSel = (g_pbar.focused && !g_pbar.confirm && !g_pbar.onInvite) ? g_pbar.sel : -1;
+            p->backFocus = !g_pbar.focused && !g_pbar.confirm;
+            const char* state = rel == ranked::Relation::Friend ? "Friend" : rel == ranked::Relation::Outgoing ? "Request sent"
+                : rel == ranked::Relation::Incoming ? "New request" : rel == ranked::Relation::Blocked ? "Blocked" : "";
+            if (state[0] != '\0') { p->profState = Tr(state); }
+            p->profNote = g_fr.acting ? "..." : g_fr.note;
+            if (onInvite && p->profInviteOff) { p->profNote = Tr(ranked::RefusalText(refusal)); }
+            if (g_pbar.confirm && g_pbar.askInvite)
+            {
+                p->confirmOn = true;
+                p->confirmSel = g_pbar.confirmYes ? 0 : 1;
+                p->confirmDanger = false;
+                p->confirmTitle = InviteText("Invite %s to a custom match?", pr.name);
+                p->confirmLine1 = Tr("The rating does not change, and there is no limit of games.");
+                p->confirmLine2 = Tr("It goes on until one of you quits.");
+                p->confirmYes = Tr("Invite");
+                p->confirmNo = Tr("Cancel");
+            }
+            else if (g_pbar.confirm)
+            {
+                p->confirmOn = true;
+                p->confirmSel = g_pbar.confirmYes ? 0 : 1;
+                const bool ask = g_pbar.asking == ranked::FriendAction::Request;
+                p->confirmDanger = !ask;
+                char q[160] = {};
+                std::snprintf(q, sizeof(q), Tr(ask ? "Send a friend request to %s?" : "Block %s?"), pr.name.c_str());
+                p->confirmTitle = q;
+                p->confirmLine1 = Tr(ask ? "If they accept, you appear on each other's friend list." : "You will not be matched with this player, and their chat is hidden.");
+                p->confirmLine2 = Tr(ask ? "You can cancel the request from their profile." : "Friendship and requests are removed. The player is not told.");
+                p->confirmYes = Tr(ask ? "Send request" : "Block");
+                p->confirmNo = Tr("Cancel");
+            }
+        }
         return;
     }
     char buf[96] = {};
@@ -2087,6 +2397,87 @@ void BuildPlayersSub(DialogInfo* p)
             if (rk.charIdx < 0) { rk.charIdx = netplay::chara_art::FindByKey("nagamori"); }   // 使用キャラの記録が無い人は、長森（自分の初期値と同じ）
         }
         rk.lines.push_back(Tr(ps));
+    }
+}
+
+// EFZ Network > Friends: 上に 4 つの見出し、左に人の行、右に、選んでいる人のカード
+void BuildFriendsSub(DialogInfo* p)
+{
+    if (g_rv.active)
+    {
+        BuildRankViewSub(p);
+        g_subCount = static_cast<int>(p->subRows.size());
+        p->subSel = 0;
+        return;
+    }
+    using netplay::i18n::Tr;
+    FriendsEnsureLocked(15000);
+    p->subReplay = false; p->subRank = true; p->subPlayers = true;
+    p->friendsView = true;
+    g_subCount = 0;
+    auto titleOf = [](const ranked::TitleRef& ref) {
+        const std::string w = WithTitle(std::string(), ref);
+        if (w.size() > 2 && w[0] == '[') { const size_t e = w.find(']'); if (e != std::string::npos) { return w.substr(1, e - 1); } }
+        return std::string();
+    };
+    const int incoming = static_cast<int>(g_fr.f.incoming.size());
+    for (int i = 0; i < 4; ++i) { p->friendHeads[i] = Tr(ranked::SectionLabel(i)); }
+    p->friendBadge = incoming;
+    if (g_fr.loaded) { ranked::ClampCursor(g_frCur, g_fr.f, g_fr.blocks); }
+    p->friendSection = g_frCur.section;
+    p->friendOnHeads = g_frCur.onHeads && !g_panelFocusBack;
+    p->friendSel = (g_frCur.onHeads || g_panelFocusBack) ? -1 : g_frCur.row;
+    p->friendCol = g_frCur.col;
+    p->friendNote = ranked::FriendNoteKey(g_fr.acting, g_fr.note, g_fr.failed, g_fr.loaded);
+    if (p->friendNote == "Could not load the list") { p->friendNote = netplay::i18n::Tr("Could not load the list"); }
+    const std::vector<ranked::Person>& list = ranked::SectionList(g_fr.f, g_fr.blocks, g_frCur.section);
+    const std::vector<ranked::FriendAction> acts = ranked::RowActions(static_cast<ranked::FriendSection>(g_frCur.section));
+    for (const ranked::Person& person : list)
+    {
+        DialogInfo::FriendRow r;
+        r.name = person.name;
+        r.tag = titleOf(person.title);
+        r.tier = TierText(person.rank);
+        if (!person.presence.empty())
+        {
+            r.stateKind = person.presence == "online" ? 1 : person.presence == "searching" ? 2 : person.presence == "in_match" ? 3 : 0;
+            r.state = Tr(r.stateKind == 1 ? "Online" : r.stateKind == 2 ? "In search" : r.stateKind == 3 ? "In a match" : "Offline");
+        }
+        for (size_t k = 0; k < acts.size() && k < 2; ++k) { r.btn[k] = Tr(ranked::ActionLabel(acts[k], true)); }
+        p->friendRows.push_back(std::move(r));
+    }
+    if (!g_fr.loaded) { p->friendEmpty = g_fr.failed ? Tr("Could not load the list") : "..."; }
+    else if (list.empty())
+    {
+        static const char* const kEmpty[4] = {"No friends yet. Send a request from a player's profile.", "No requests.", "No requests waiting for an answer.", "No one is blocked."};
+        p->friendEmpty = Tr(kEmpty[g_frCur.section]);
+    }
+    // 右のカード: カーソルのある人（見出しにいるときは、一覧の先頭の人）
+    if (g_frCur.row >= 0 && g_frCur.row < static_cast<int>(list.size()))
+    {
+        const ranked::Person& sr = list[static_cast<size_t>(g_frCur.row)];
+        const long long now = NowMs();
+        if (g_peekWant != sr.id) { g_peekWant = sr.id; g_peekWantSince = now; }
+        const auto it = g_peekCache.find(sr.id);
+        const bool have = it != g_peekCache.end();
+        if ((!have || now - it->second.at >= 60000) && g_peekBusyId.empty() && now - g_peekWantSince >= 200) { PeekFetchLocked(sr.id); }
+        DialogInfo::RankCard& rk = p->rkcard;
+        rk.valid = true;
+        rk.name = sr.name;
+        rk.title = titleOf(sr.title);
+        rk.tier = TierText(sr.rank);
+        if (have && it->second.ok)
+        {
+            const ranked::ProfileDetail& d = it->second.det;
+            if (d.hasRating) { char rb[48] = {}; std::snprintf(rb, sizeof(rb), Tr("Rating %d"), d.rating); rk.rating = rb; }
+            for (const ranked::ProfileDetail::CharStat& cs : d.characters)
+            {
+                const std::string k = CharKeyFromServerName(cs.name);
+                const int ci = k.empty() ? -1 : netplay::chara_art::FindByKey(k);
+                if (ci >= 0) { rk.charIdx = ci; break; }
+            }
+            if (rk.charIdx < 0) { rk.charIdx = netplay::chara_art::FindByKey("nagamori"); }
+        }
     }
 }
 
@@ -2462,6 +2853,7 @@ void BuildControllerTab(DialogInfo* p)
     else if (!g_ctrlNote.empty() && NowMs() < g_ctrlNoteUntilMs) { p->ctrlNote = g_ctrlNote; }
 }
 
+void DriveInviteLocked();
 void EnsureChatConnectionLocked();   // 後ろで定義（探索の接続の仕組みを使う）
 
 bool ChatConnected()
@@ -2543,6 +2935,38 @@ void BuildTabLines(DialogInfo* p, int tab)
     else if (tab == 3) { BuildReplayLines(p); }
 }
 
+// 招待の窓の中身（確認の箱と同じ形）
+void FillInviteBoxLocked(DialogInfo* d)
+{
+    using netplay::i18n::Tr;
+    const ranked::InviteView iv = InviteShownLocked();
+    d->confirmOn = true;
+    d->confirmDanger = false;
+    d->confirmTag = Tr("Custom Match");
+    d->confirmTitle.clear(); d->confirmLine1.clear(); d->confirmLine2.clear(); d->confirmYes.clear(); d->confirmNo.clear();
+    d->confirmSel = 0;
+    char buf[160] = {};
+    if (iv.state == ranked::InviteState::Answered || g_inviteAcceptWait) { d->confirmTitle = Tr("Starting the custom match..."); }
+    else if (iv.state == ranked::InviteState::Incoming)
+    {
+        d->confirmTitle = InviteText("%s invites you to a custom match", iv.name);
+        d->confirmLine1 = Tr("The rating does not change, and there is no limit of games.");
+        std::snprintf(buf, sizeof(buf), Tr("It goes on until one of you quits. (%d s left)"), iv.secondsLeft);
+        d->confirmLine2 = buf;
+        d->confirmYes = Tr("Take it");
+        d->confirmNo = Tr("Refuse");
+        d->confirmSel = g_inviteSel;
+    }
+    else if (g_inviteAsk.on || iv.state == ranked::InviteState::Waiting)
+    {
+        d->confirmTitle = InviteText("Waiting for %s to answer", g_inviteAsk.on ? g_inviteAsk.name : iv.name);
+        std::snprintf(buf, sizeof(buf), Tr("%d s left"), g_inviteAsk.on ? 30 : iv.secondsLeft);
+        d->confirmLine1 = buf;
+        d->confirmYes = Tr("Cancel the invitation");
+    }
+    else { d->confirmTitle = g_inviteMsg; d->confirmYes = Tr("Close"); }
+}
+
 void UpdateDialogLocked()
 {
     const uint64_t now = NowMs();
@@ -2620,11 +3044,14 @@ void UpdateDialogLocked()
                     p.multiTile[0] = netplay::i18n::Tr("Ranking");
                     p.multiTile[1] = netplay::i18n::Tr("Replays");
                     p.multiTile[2] = netplay::i18n::Tr("Players");
+                    FriendsEnsureLocked(30000);
+                    if (g_fr.support == ranked::FriendSupport::Yes) { p.multiTile[3] = netplay::i18n::Tr("Friends"); p.friendBadge = static_cast<int>(g_fr.f.incoming.size()); }
+                    else if (g_netSel > 2) { g_netSel = 2; }
                     p.multiSel = g_panelFocusBack ? -1 : g_netSel;
                 }
                 else if (g_multi == 4)
                 {
-                    p.header = netplay::i18n::Tr(g_panelTab == 3 ? "Ranking" : g_panelTab == 6 ? "Players" : "Replays");
+                    p.header = netplay::i18n::Tr(g_panelTab == 3 ? "Ranking" : g_panelTab == 6 ? "Players" : g_panelTab == 8 ? "Friends" : "Replays");
                     p.subFull = true;
                 }
                 else if (g_multi == 5)
@@ -2685,7 +3112,7 @@ void UpdateDialogLocked()
         else if (v.phase == ranked::SessionPhase::Queued)
         {
             char buf[64] = {};
-            std::snprintf(buf, sizeof(buf), "SEARCHING (%s)  %d:%02d", SearchLabel(v.searchMode).c_str(), v.queuedSeconds / 60, v.queuedSeconds % 60);
+            std::snprintf(buf, sizeof(buf), "%s  %d:%02d", netplay::i18n::Tr(ranked::SearchingKey(v.searchMode)), v.queuedSeconds / 60, v.queuedSeconds % 60);
             p.status = buf;
         }
         else if (actual != wantNow && !wantNow.empty())
@@ -2694,21 +3121,24 @@ void UpdateDialogLocked()
         }
         else
         {
-            p.status = wantNow.empty() ? std::string() : ("SEARCHING (" + SearchLabel(actual) + ")");   // 探していないときは、何も出さない
+            p.status = wantNow.empty() ? std::string() : netplay::i18n::Tr(ranked::SearchingKey(actual));   // 探していないときは、何も出さない
         }
         if (g_session.Pause().Active(now)) { p.note = PauseTextLocked(ranked::PauseText::Still); p.status.clear(); }   // 休止中: 残り時間と問い合わせ先
         p.rowLabel[0] = netplay::i18n::Tr("Ranked Match");
         p.rowLabel[1] = netplay::i18n::Tr("Free Match");
         p.rowLabel[2] = netplay::i18n::Tr("Confirm Before Accepting");   // 保存値は auto_accept のまま。表示だけ反転（ON=承諾する前に確認を出す。OFF=確認せず、すぐ承諾）
         p.rowLabel[3] = netplay::i18n::Tr("Upload Replays");
+        p.rowLabel[4] = netplay::i18n::Tr("Return to Training");
         p.rowOn[0] = g_wantRanked;
         p.rowOn[1] = g_wantFree;
         p.rowOn[2] = !g_autoAccept;
         p.rowOn[3] = g_uploadReplays;
+        p.rowOn[4] = g_returnTraining;
         p.rowValue[0] = netplay::i18n::Tr(g_wantRanked ? "On" : "Off");
         p.rowValue[1] = netplay::i18n::Tr(g_wantFree ? "On" : "Off");
         p.rowValue[2] = netplay::i18n::Tr(g_autoAccept ? "Off" : "On");
         p.rowValue[3] = netplay::i18n::Tr(g_uploadReplays ? "On" : "Off");
+        p.rowValue[4] = netplay::i18n::Tr(g_returnTraining ? "On" : "Off");
         p.restartNeeded = netplay::update_check::IsUpdateInstalled();
         const bool rowFocus = !g_panelFocusBack && !g_panelFocusTabs;   // 「戻る」やタブの行にカーソルがあるときは、項目を明るくしない
         p.selected = rowFocus ? g_panelSel : -1;
@@ -2716,12 +3146,13 @@ void UpdateDialogLocked()
         p.profileRank = g_snap.haveMe ? TierText(g_snap.me.rank) : std::string();
         {
             // 選んでいる項目の説明（左下）
-            static const char* const kHelp[4] = {
+            static const char* const kHelp[ranked::kPanelRows] = {
                 "Search for a ranked match. The result changes your rating.",
                 "Search for a casual match. The rating does not change.",
                 "Choose whether a confirmation screen is shown when an opponent is found.",
-                "Send the replays of your matches to the server."};
-            p.help = (rowFocus && g_panelSel >= 0 && g_panelSel < 4) ? netplay::i18n::Tr(kHelp[g_panelSel]) : std::string();
+                "Send the replays of your matches to the server.",
+                "If a match is found during training, go back to it afterwards."};
+            p.help = (rowFocus && g_panelSel >= 0 && g_panelSel < ranked::kPanelRows) ? netplay::i18n::Tr(kHelp[g_panelSel]) : std::string();
             if (!p.note.empty() && (g_panelSel == 0 || g_panelSel == 1)) { p.help.clear(); }   // 休止中は、すぐ上に、休止の知らせがある
             if (LauncherOwned() && rowFocus && (g_panelSel == 0 || g_panelSel == 1)) { p.help = netplay::i18n::Tr("Please use the launcher"); }   // ランチャーから起動: 探すのは、ランチャーで（説明の行を、この案内に置き換える）
         }
@@ -2734,8 +3165,10 @@ void UpdateDialogLocked()
         if (g_multi == 1 || g_multi == 3 || g_multi == 5) {}
         else if (g_panelTab == 1) { BuildControllerTab(&p); }
         else if (g_panelTab == 5) { BuildChatTab(&p); }
-        else if (g_multi == 4) { if (g_panelTab == 3) { BuildRankingSub(&p); } else if (g_panelTab == 6) { BuildPlayersSub(&p); } else { BuildReplaySub(&p); } }
+        else if (g_multi == 4) { if (g_panelTab == 3) { BuildRankingSub(&p); } else if (g_panelTab == 6) { BuildPlayersSub(&p); } else if (g_panelTab == 8) { BuildFriendsSub(&p); } else { BuildReplaySub(&p); } }
         else if (g_panelTab >= 2) { BuildTabLines(&p, g_panelTab - 1); if (g_multi == 2 && g_panelTab == 2) { BuildTitleEdit(&p); if (!p.prof.valid) { p.multiTile[2].clear(); p.multiTile[3].clear(); } } }   // 読み込み中・失敗のときは、古い描き方（タイル2枚）   // 1: プロフィール / 2: ランキング / 3: リプレイ
+        const bool inviteUi = InviteUiLocked();
+        if (inviteUi) { if (!g_inviteGate.Opened()) { g_inviteGate.OpenNow(now); } FillInviteBoxLocked(&p); }   // メニューの上に、窓だけを重ねる
         g_dialog = p;
         g_hasDialog = true;
         g_dialogUp = false;   // 設定パネルは、別の仕組みで Esc を受け止める
@@ -2767,7 +3200,7 @@ void UpdateDialogLocked()
         const int pv = g_previewBetween == 5 ? kCycle[(now / 3000) % 6] : g_previewBetween;   // 5 = 全部の見本を、3秒ごとに回す（6 = 決着後・ランク、7 = 決着後・フリー）
         b.rmMineState = g_previewBetween != 0 ? (pv == 4 ? 1 : 0) : netplay::ranked_match::BetweenMine();
         b.rmPeerState = g_previewBetween != 0 ? (pv == 2 ? 1 : pv == 3 ? 2 : 0) : netplay::ranked_match::BetweenPeer();
-        b.rmNeed = netplay::ranked_match::GamesToWin();
+        b.rmNeed = (g_previewBetween == 0 && v.custom) ? 0 : netplay::ranked_match::GamesToWin();   // 0 = 本数制限なし
         b.rmLeftMs = g_previewBetween != 0 ? 20000 - static_cast<int>(now % 20000) : netplay::ranked_match::BetweenMsLeft();
         if (b.rmPeerState == ranked::kBetweenQuit) { b.rmPeerNote = netplay::i18n::Tr("Left the match"); b.rmMineNote = netplay::i18n::Tr("The match is ending..."); }
         else
@@ -2851,17 +3284,43 @@ void UpdateDialogLocked()
         g_inputBlocked = false;   // ゲームの入力欄は、ここでは消さない（2台の片方だけが消すと、同期が崩れる）。入力は、通信に乗る前に止めている（ResultFrame）
         return;
     }
+    if (InviteUiLocked())
+    {
+        DialogInfo d;
+        d.urgent = true;
+        if (g_inviteGate.Opened()) { d.confirmOnly = true; FillInviteBoxLocked(&d); }
+        else
+        {
+            // キャラ選択・対戦画面（トレーニングなど）: いきなり窓を出さず、下の帯で知らせる。Tab か決定で、窓が開く
+            d.banner = true;
+            d.modeCustom = true;
+            d.modeTag = netplay::i18n::Tr("Custom Match");
+            d.title = InviteText("%s invites you to a custom match", v.invite.name);
+            d.hint = netplay::i18n::Tr("Tab / OK button: Confirm");
+            d.countdown = v.invite.secondsLeft;
+            d.buttonCount = 2;   // 帯の描き方（数字つき）は、成立の知らせと同じ
+            d.buttons[0] = netplay::i18n::Tr("Take it");
+            d.buttons[1] = netplay::i18n::Tr("Refuse");
+        }
+        g_dialog = d;
+        g_hasDialog = true;
+        g_dialogUp = true;
+        EscSeen();
+        g_inputBlocked = !d.banner;   // 帯の間は、ゲームの操作を止めない
+        return;
+    }
     DialogInfo d;
     bool has = true;
     const bool isRanked = (v.phase == ranked::SessionPhase::Found || v.phase == ranked::SessionPhase::Accepted)
         ? (v.offer.mode == "ranked") : (v.searchMode == "ranked");
-    const std::string searchLabel = SearchLabel(v.searchMode);
     char buf[96] = {};
     switch (v.phase)
     {
     case ranked::SessionPhase::Queued:
-        std::snprintf(buf, sizeof(buf), "SEARCHING (%s)  %d:%02d", searchLabel.c_str(), v.queuedSeconds / 60, v.queuedSeconds % 60);
+        std::snprintf(buf, sizeof(buf), "%s  %d:%02d", netplay::i18n::Tr(ranked::SearchingKey(v.searchMode)), v.queuedSeconds / 60, v.queuedSeconds % 60);
         d.title = buf;
+        d.searching = true;
+        if (!v.carriedNotice.empty()) { d.title = netplay::i18n::Tr(v.carriedNotice.c_str()); d.searching = false; }   // 相手が取り消した: 探し直しながら、少しの間、知らせる
         break;
     case ranked::SessionPhase::Found:
         d.title = isRanked ? netplay::i18n::Tr("A ranked opponent was found. Join the match?")
@@ -2900,8 +3359,8 @@ void UpdateDialogLocked()
         if (g_waitGate.Automatic()) { d.banner = true; d.compact = false; d.hint = netplay::i18n::Tr("Esc: cancel the match"); d.buttonCount = 0; }   // 自動承諾: ボタンでは取り消さない
         break;
     case ranked::SessionPhase::Starting:
-        d.title = "CONNECTING...";
-        d.detail = "PLEASE WAIT";
+        d.title = netplay::i18n::Tr("CONNECTING...");
+        d.detail = netplay::i18n::Tr("PLEASE WAIT");
         break;
     default:
         if (g_pauseNotice.On())
@@ -2915,6 +3374,7 @@ void UpdateDialogLocked()
         else { has = false; }
         break;
     }
+    if (now < g_inviteToastUntilMs && (v.phase == ranked::SessionPhase::Queued || !has)) { d = DialogInfo(); d.title = g_inviteToast; has = true; }
     // 自動承諾: 成立から承諾・接続へ、一瞬で進むので、「見つかりました」の知らせは、成立から 8 秒は出し続ける（相手の名前と段位を、読めるように）。
     // 接続が早く済んで、キャラクター選択に入っても、消さない（下の帯なので、選択のじゃまにならない）
     constexpr uint64_t kFoundNoticeMs = 8000;
@@ -2942,6 +3402,7 @@ void UpdateDialogLocked()
         x->modeTag = netplay::i18n::Tr(x->modeRanked ? "Ranked Match" : "Free Match");
     };
     if (has && (overlayOnPage || d.banner)) { setMode(&d, v.offer.mode); }
+    if (has && overlayOnPage && v.custom) { d.modeCustom = true; d.modeRanked = false; d.modeTag = netplay::i18n::Tr("Custom Match"); d.detail = v.offer.opponentName.empty() ? d.detail : "VS " + v.offer.opponentName; }
     if (g_previewOffer && v.phase != ranked::SessionPhase::Found && v.phase != ranked::SessionPhase::Accepted)
     {
         static const bool s_previewFree = std::getenv("EFZ_PREVIEW_OFFER_FREE") != nullptr;   // 見本を、フリーマッチの成立にする
@@ -2981,10 +3442,34 @@ void UpdateDialogLocked()
         g_inputBlocked = true;   // 確認のダイアログが上に出ている間は、裏のゲームの入力を止める（本物と同じ）
         return;
     }
+    if (g_leaveQuitMs != 0 || g_leaveBox.Opened() || (g_leaveBoxAvailable && !has))
+    {
+        d = DialogInfo();
+        has = true;
+        d.modeCustom = true; d.modeTag = netplay::i18n::Tr("Custom Match");
+        if (g_leaveQuitMs != 0) { d.title = netplay::i18n::Tr("The match is ending..."); d.modeTag.clear(); }
+        else if (!g_leaveBox.Opened()) { d.title = netplay::i18n::Tr("Tab / Back button: Quit the match"); d.modeTag.clear(); }
+        else
+        {
+            d.title = netplay::i18n::Tr("Quit this custom match?");
+            d.buttons[0] = netplay::i18n::Tr("Continue");
+            d.buttons[1] = netplay::i18n::Tr("Quit the match");
+            d.buttonCount = 2;
+            d.selected = g_leaveBox.Selected();
+            d.hint = netplay::i18n::Tr("Arrows: select   Enter / Z: confirm");
+            d.urgent = true;
+        }
+        g_dialog = d;
+        g_hasDialog = true;
+        g_dialogUp = d.urgent;
+        if (d.urgent) { EscSeen(); }
+        g_inputBlocked = false;   // ゲームの入力欄は消さない（2台の片方だけが消すと、同期が崩れる）
+        return;
+    }
     g_dialog = d;
     g_hasDialog = has;
     g_dialogUp = has && d.urgent;
-    if (g_dialogUp.load()) { g_escGuard.Seen(NowMs()); }
+    if (g_dialogUp.load()) { EscSeen(); }
     // 上にウィンドウ（成立の知らせの帯・確認のダイアログ）が出ている間は、裏のゲームの入力を止める。
     // 止めないのは、探している間の帯と、自動承諾の帯（答えることが無い、知らせだけ）
     g_inputBlocked = has && d.urgent && !(d.banner && g_autoAccept);
@@ -3002,7 +3487,7 @@ void PumpSessionLocked()
             const ranked::SessionPhase lph = g_session.View(NowMs()).phase;
             const bool idle = lph == ranked::SessionPhase::Connecting || lph == ranked::SessionPhase::Offline || lph == ranked::SessionPhase::Failed
                 || lph == ranked::SessionPhase::Connected;
-            if (g_client != nullptr && idle && !g_pageOpen && g_pendingMode.empty() && WantMode().empty() && !netplay::ranked_match::Active())
+            if (g_client != nullptr && idle && !InviteBusyLocked() && !g_pageOpen && g_pendingMode.empty() && WantMode().empty() && !netplay::ranked_match::Active())
             {
                 g_client->Stop();
                 g_session.Reset();
@@ -3063,6 +3548,7 @@ void PumpSessionLocked()
         g_pauseNotice.Show(ranked::PauseText::Stopped);
         mod::Log("ranked_menu: the server paused the search (reason=%s, %d min) - switch off", g_session.Pause().reason.c_str(), g_session.Pause().MinutesLeft(NowMs()));
     }
+    UpdateNetplayHoldLocked();
     TrySearchLocked();
     DriveMatchLocked();
     g_session.Tick(NowMs());
@@ -3223,7 +3709,7 @@ void FetchWorker(unsigned generation, bool quiet)
                 bool aa = g_autoAccept, ur = g_uploadReplays;
                 std::string ck;
                 ranked::ModSettingsMigration mg = ranked::ModSettingsMigration::None;
-                if (ranked::LoadModSettings(&aa, &ur, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv(), &ck, &mg))
+                if (ranked::LoadModSettings(&aa, &ur, ranked::UseDevConfig(), ranked::ConfigDirOverrideFromEnv(), &ck, &mg, &g_returnTraining))
                 {
                     if (mg == ranked::ModSettingsMigration::Reset) { mod::Log("ranked_menu: settings from an older version - \"confirm before accepting\" turned off once"); }
                     else if (mg == ranked::ModSettingsMigration::SaveFailed) { mod::Log("ranked_menu: settings from an older version - accepting automatically, but the file could not be saved (trying again next time)"); }
@@ -3233,7 +3719,8 @@ void FetchWorker(unsigned generation, bool quiet)
                     if (ci >= 0) { g_charKey = ck; g_charCursor = ci; }
                     g_charCleared = (ck == "none");
                 }
-                mod::Log("ranked_menu: settings autoAccept=%d uploadReplays=%d", g_autoAccept ? 1 : 0, g_uploadReplays ? 1 : 0);
+                netplay::origin_return::SetEnabled(g_returnTraining);
+                mod::Log("ranked_menu: settings autoAccept=%d uploadReplays=%d returnTraining=%d", g_autoAccept ? 1 : 0, g_uploadReplays ? 1 : 0, g_returnTraining ? 1 : 0);
             }
             g_queueAllowed = next.registered;   // 登録済みなら、本番サーバーでも探せる
             g_session.SetAbortOnStart(false);   // 成立したら、本当に接続する
@@ -3397,7 +3884,7 @@ void LeaveMenuLocked()
     g_snap = Snapshot();
     {
         const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
-        if (!g_pendingMode.empty() || ph == ranked::SessionPhase::Connecting || ph == ranked::SessionPhase::Queued || ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted
+        if (!g_pendingMode.empty() || InviteBusyLocked() || ph == ranked::SessionPhase::Connecting || ph == ranked::SessionPhase::Queued || ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted
             || ph == ranked::SessionPhase::Starting || ph == ranked::SessionPhase::Playing)
         {
             return;   // 探している・承諾待ち・接続中・対戦中は、ページを出ても続ける（画面に、ダイアログを出す）。終わったら、自分で閉じる
@@ -3560,6 +4047,7 @@ void PumpNewsLocked()
     }
     {
         // 対戦の結果で、新しい称号が付いた: お知らせの先頭（新しい順）に足して、残す
+        if (g_session.TakeFriendsChanged()) { g_fr.fetchedAt = 0; }   // 申請が届いた・成立した: 次に画面を作るとき、読み直す
         const std::vector<std::string> got = g_session.TakeNewTitles();
         if (!got.empty())
         {
@@ -3644,6 +4132,7 @@ void UpdateBattlePauseLocked()
 }
 
 // F4 で、設定パネルを開閉する（どの画面でも）。開いたとき true（取得を始める合図。ロックの外で始める）
+void StartInviteLocked(const std::string& id, const std::string& name);   // 後ろで定義（探索の接続の仕組みを使う）
 bool HandlePanelKeysLocked()
 {
     UpdateBattlePauseLocked();
@@ -3675,6 +4164,12 @@ bool HandlePanelKeysLocked()
     const PadState pad = fg ? ReadPad() : PadState();                       // XInput のコントローラー
     // F4 は、トレーニングなどのゲーム画面では、ゲーム自身の機能と重なる。F9 でも開けるようにしてある
     const bool escPressed = g_escRequested.exchange(false);
+    if (g_panelOpen || trialMenuOpen) { EscSeen(); }   // ほかのボタンで閉じた直後の Esc も、ゲームに渡さない
+    if (escPressed && trialMenuOpen)   // コマンドリスト・お題の一覧: Esc は「戻る」（X・B と同じ）
+    {
+        if (trial::commands::MenuOpen()) { trial::commands::PressBack(); }
+        else { trial::runtime::PressBack(); }
+    }
     if (GetTickCount64() >= g_nextHotkeyLoadMs)   // EfzConfig+ で変えた値も、2秒以内に効く
     {
         g_nextHotkeyLoadMs = GetTickCount64() + 2000;
@@ -3737,6 +4232,16 @@ bool HandlePanelKeysLocked()
     if (g_panelOpen && (eNo || (f4 && !g_pF4))) { mod::Log("ranked_menu: panel back/close by keyX=%d padB=%d padBack=%d esc=%d f4key=%d", key('X') ? 1 : 0, pad.b ? 1 : 0, pad.back ? 1 : 0, escPressed ? 1 : 0, (key(VK_F4) || hotkeyDown) ? 1 : 0); }
     g_pF4 = f4; g_pUp = up; g_pDown = down; g_pLeft = left; g_pRight = right; g_pOk = ok; g_pNo = no; g_pMove = gi.move;
     if (trialMenuOpen || trial::runtime::MenuOpen() || trial::commands::MenuOpen()) { return false; }
+
+    {
+        // 招待の窓が上に出ている（帯だけのときは、メニューを開ける）: キーは、窓の操作だけに使う。メニューの Esc も、窓へ渡す。
+        // 窓を閉じた決定・取り消しが、後ろのメニューにも届かないように、閉じたフレームも読み飛ばす（押しっぱなしは、上の「前の状態」で数えない）
+        static bool s_inviteUi = false;
+        const bool ui = InviteUiLocked(), was = s_inviteUi;
+        s_inviteUi = ui;
+        if (ui && escPressed) { g_escDialog = true; }
+        if ((ui || was) && (g_panelOpen || g_inviteGate.Opened())) { return false; }
+    }
 
     const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
     const bool busy = ph == ranked::SessionPhase::Found || ph == ranked::SessionPhase::Accepted
@@ -3967,19 +4472,41 @@ bool HandlePanelKeysLocked()
             else if (eOk) { g_panelFocusBack = false; g_multi = 1; return false; }   // 「戻る」: マルチメニューへ
         }
         else if (eDown) { g_panelFocusBack = true; }
-        else if (eLeft) { g_netSel = (g_netSel + 2) % 3; } else if (eRight) { g_netSel = (g_netSel + 1) % 3; }
-        else if (eOk) { g_rv = RankView(); g_multi = 4; g_panelTab = (g_netSel == 2) ? 6 : 3 + g_netSel; g_subSel = 0; g_panelFocusBack = false; g_panelFocusTabs = false; if (g_panelTab == 4) { ReplayEnterLocked(); } return false; }
+        else if (eLeft) { const int n = g_fr.support == ranked::FriendSupport::Yes ? 4 : 3; g_netSel = (g_netSel + n - 1) % n; }
+        else if (eRight) { const int n = g_fr.support == ranked::FriendSupport::Yes ? 4 : 3; g_netSel = (g_netSel + 1) % n; }
+        else if (eOk) { g_rv = RankView(); if (g_netSel == 3) { g_frCur = ranked::FriendCursor(); g_fr.note.clear(); g_fr.fetchedAt = 0; }
+            g_multi = 4; g_panelTab = (g_netSel == 3) ? 8 : (g_netSel == 2) ? 6 : 3 + g_netSel; g_subSel = 0; g_panelFocusBack = false; g_panelFocusTabs = false; if (g_panelTab == 4) { ReplayEnterLocked(); } return false; }
         if (eF4 || eNo || eMulti) { g_multi = 1; g_panelFocusBack = false; }
         return false;
     }
-    if (g_multi == 4 && (g_panelTab == 3 || g_panelTab == 6) && g_rv.active && (eF4 || eNo || eMulti || eOk))
+    if (ProfileButtonsLocked())
+    {
+        // 相手のプロフィールのボタン。はじめは「戻る」（決定を続けて押しても、申請は送らない）。上で、ボタンへ
+        if (g_pbar.confirm && (eNo || eF4 || eMulti)) { g_pbar.confirm = false; return false; }
+        if (g_pbar.focused || g_pbar.confirm)
+        {
+            if (eLeft || eRight || eOk || eDown || eUp)
+            {
+                const ranked::FriendKey k = eOk ? ranked::FriendKey::Ok : eLeft ? ranked::FriendKey::Left : eRight ? ranked::FriendKey::Right : eUp ? ranked::FriendKey::Up : ranked::FriendKey::Down;
+                const ranked::FriendCommand cmd = ranked::ProfileBarKey(g_pbar, k, ranked::RelationOf(g_fr.f, g_fr.blocks, g_rv.id), true, InviteRefusalLocked() == ranked::InviteRefusal::None);
+                if (cmd.kind == ranked::FriendCommand::Invite) { StartInviteLocked(g_rv.id, g_rv.prof.name); }
+                if (cmd.kind == ranked::FriendCommand::Act) { FriendsActLocked(cmd.action, g_rv.id); }
+                return false;
+            }
+            if (g_pbar.confirm || !(eNo || eF4 || eMulti)) { return false; }
+        }
+        else if (eUp) { g_pbar.focused = true; g_panelFocusBack = false; return false; }
+        else if (eDown) { return false; }
+    }
+    if (g_multi == 4 && (g_panelTab == 3 || g_panelTab == 6 || g_panelTab == 8) && g_rv.active && (eF4 || eNo || eMulti || eOk))
     {
         // プロフィールから、一覧へ。見ていた人の行（とそのページ）に戻る。見ている間に並びが変わっても、同じ人を探す
         const std::string backId = g_rv.id;
         const int backSel = g_rv.backSel;
         g_rv = RankView();
         g_subSel = backSel;
-        const std::vector<ranked::LeaderRow>& rows = g_panelTab == 3 ? g_snap.leaders : g_snap.players;
+        static const std::vector<ranked::LeaderRow> kNone;
+        const std::vector<ranked::LeaderRow>& rows = g_panelTab == 3 ? g_snap.leaders : g_panelTab == 6 ? g_snap.players : kNone;
         for (size_t i = 0; i < rows.size() && i < kListMax; ++i) { if (rows[i].id == backId) { g_subSel = static_cast<int>(i); break; } }
         g_panelFocusBack = false;
         return false;
@@ -4097,6 +4624,20 @@ bool HandlePanelKeysLocked()
             else if (eOk) { if (g_rs.col == 0) { ReplaySaveGameLocked(); } else { ReplayVideoLocked(); } }
         }
     }
+    else if (g_multi == 4 && g_panelTab == 8 && !g_rv.active && !g_panelFocusBack)
+    {
+        if (g_fr.loaded && (eUp || eDown || eLeft || eRight || eOk))
+        {
+            const ranked::FriendKey k = eOk ? ranked::FriendKey::Ok : eUp ? ranked::FriendKey::Up : eDown ? ranked::FriendKey::Down
+                : eLeft ? ranked::FriendKey::Left : ranked::FriendKey::Right;
+            const ranked::FriendCommand cmd = ranked::FriendScreenKey(g_frCur, k, g_fr.f, g_fr.blocks);
+            if (cmd.kind == ranked::FriendCommand::ToBack) { g_panelFocusBack = true; }
+            else if (cmd.kind == ranked::FriendCommand::OpenProfile) { OpenRankViewLocked(cmd.id); }
+            else if (cmd.kind == ranked::FriendCommand::Act) { FriendsActLocked(cmd.action, cmd.id); }
+        }
+        else if (eDown) { g_panelFocusBack = true; }
+        g_panelFocusTabs = false;
+    }
     else if (g_multi == 4 && !g_panelFocusBack)
     {
         // ランキング・リプレイ: 上下で行を選ぶ。一番下で下へ行くと、「戻る」へ
@@ -4123,7 +4664,7 @@ bool HandlePanelKeysLocked()
     else if (g_panelFocusBack)
     {
         // 「戻る」にいる: 決定で閉じる（下の `eF4 || eNo || backOk`）。上で、中身に戻る
-        if (eUp) { g_panelFocusBack = false; if (g_panelTab == 0) { g_panelSel = 3; } }
+        if (eUp) { g_panelFocusBack = false; if (g_panelTab == 0) { g_panelSel = ranked::kPanelRows - 1; } }
     }
     else if (g_panelTab == 1)
     {
@@ -4219,11 +4760,18 @@ bool HandlePanelKeysLocked()
     {
         // マッチング: 上下で行を選び、左右・決定で、ON/OFF。一番上の行から上へ行くと、タブの行へ。一番下の行から下へ行くと、「戻る」へ
         if (eUp) { if (g_panelSel == 0) { g_panelFocusTabs = true; } else { --g_panelSel; } }
-        else if (eDown) { if (g_panelSel < 3) { ++g_panelSel; } else { g_panelFocusBack = true; } }
+        else if (eDown) { if (g_panelSel < ranked::kPanelRows - 1) { ++g_panelSel; } else { g_panelFocusBack = true; } }
         if (eLeft || eRight || eOk)
         {
             if (g_panelSel <= 1) { ToggleModeLocked(g_panelSel == 0 ? "ranked" : "free"); }
             else if (g_panelSel == 2) { g_autoAccept = !g_autoAccept; SaveSettings(); mod::Log("ranked_menu: auto accept -> %d", g_autoAccept ? 1 : 0); }
+            else if (g_panelSel == 4)
+            {
+                g_returnTraining = !g_returnTraining;
+                netplay::origin_return::SetEnabled(g_returnTraining);
+                SaveSettings();
+                mod::Log("ranked_menu: return to training -> %d", g_returnTraining ? 1 : 0);
+            }
             else { g_uploadReplays = !g_uploadReplays; SaveSettings(); mod::Log("ranked_menu: upload replays -> %d", g_uploadReplays ? 1 : 0); }
         }
     }
@@ -4255,6 +4803,76 @@ bool HandlePanelKeysLocked()
 }
 }
 
+bool ChatScreenOpen()
+{
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    static bool s_last = false;   // ロックが取れないフレームは、前の値
+    if (lock.owns_lock()) { s_last = g_pageOpen && g_chatOnly; }
+    return s_last;
+}
+
+std::string ChatKeyLabel()
+{
+    return netplay::options::keybinds::FormatBindingValue(g_chatHotkey);
+}
+
+bool GetMainCardsInfo(MainCardsInfo* out)
+{
+    if (out == nullptr) { return false; }
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) { return false; }
+    MainCardsInfo info;
+    const ranked::SessionView v = g_session.View(NowMs());
+    info.wantRanked = g_wantRanked;
+    info.wantFree = g_wantFree;
+    if (v.phase == ranked::SessionPhase::Queued)
+    {
+        info.searchingRanked = v.searchMode == "ranked" || v.searchMode == "both";
+        info.searchingFree = v.searchMode == "free" || v.searchMode == "both";
+        info.queuedSeconds = v.queuedSeconds;
+        info.noticeShown = !v.carriedNotice.empty();
+    }
+    info.offerPending = v.phase == ranked::SessionPhase::Found || v.phase == ranked::SessionPhase::Accepted
+        || v.phase == ranked::SessionPhase::Starting;
+    info.name = g_snap.haveMe ? g_snap.me.name : g_playerName;
+    if (v.myRankKnown)   // 対戦のあとは、サーバーから届いた結果が、いちばん新しい
+    {
+        ranked::RankInfo r = g_snap.me.rank;
+        r.placement = v.myPlacement;
+        r.hasRank = !v.myPlacement;
+        r.tier = v.myTier;
+        r.tierName = v.myRankName;
+        r.points = v.myPoints;
+        if (!r.placement) { info.rank = TierText(r); }
+    }
+    if (info.rank.empty())
+    {
+        if (g_snap.haveMe && g_snap.me.rank.placement)
+        {
+            char buf[96] = {};
+            std::snprintf(buf, sizeof(buf), netplay::i18n::Tr("Placement: %d left"), g_snap.me.rank.placementGamesLeft);
+            info.rank = buf;
+        }
+        else if (g_snap.haveMe) { info.rank = g_snap.me.rank.hasRank ? TierText(g_snap.me.rank) : std::string(netplay::i18n::Tr("No rank yet")); }
+        else if (g_snap.phase == Phase::Ready && !g_snap.registered) { info.rank = netplay::i18n::Tr("Not registered"); }
+        else if (g_snap.phase == Phase::Ready || g_snap.phase == Phase::Failed) { info.rank = netplay::i18n::Tr("Server unreachable"); }
+    }
+    *out = std::move(info);
+    return true;
+}
+
+void RefreshForMainCards()
+{
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || g_snap.phase == Phase::Loading) { return; }
+    const bool first = g_snap.phase != Phase::Ready || !g_snap.haveMe;
+    if (g_snap.phase != Phase::Idle && NowMs() - g_lastFetchMs.load() < (first ? 10000u : 60000u)) { return; }
+    if (g_snap.phase != Phase::Ready) { StartFetchLocked(); return; }
+    if (g_quietBusy.load()) { return; }
+    g_quietBusy = true;   // 表示を「読み込み中」に戻さずに、取り直す
+    std::thread(FetchWorker, g_generation.load(), true).detach();
+}
+
 void OpenSettings(int row)
 {
     bool startFetch = false;
@@ -4274,25 +4892,90 @@ void OpenSettings(int row)
     if (startFetch) { StartFetch(); }
 }
 
+// Esc を受け取る相手。画面・成立の帯・確認のダイアログが出ている間は、Esc をゲームに渡さない（渡すと、ゲームが終了してしまう）
+namespace
+{
+// タイトルの上に、NETPLAY の画面が出ている（対戦中・キャラ選択は含まない）
+bool NetplayUp() { return netplay::hooks::IsNetplayMenuActive() && ReadScreenIndex() == 0; }
+
+ranked::EscGuard::Top EscTop()
+{
+    using Top = ranked::EscGuard::Top;
+    return netplay::name_prompt::Typing() ? Top::Typing
+        : g_panelOpen ? Top::Panel
+        : (trial::commands::MenuOpen() || trial::runtime::MenuOpen()) ? Top::Trial
+        : g_dialogUp.load() ? Top::Dialog
+        : NetplayUp() ? Top::Netplay : Top::None;
+}
+
+// NETPLAY の画面が Esc を読むたびに呼ばれる
+bool FilterNetplayEsc(bool physical)
+{
+    const uint64_t now = NowMs();
+    if (NetplayUp()) { g_escGuard.Seen(now); g_escKey.Seen(now); }   // NETPLAY を離れた直後の Esc も、ゲームに渡さない
+    physical = physical || netplay::key_ini::TestEscDown();
+    if (netplay::key_ini::TestEscOff()) { return physical; }
+    const ranked::EscGuard::Top top = EscTop();
+    const bool covered = top != ranked::EscGuard::Top::None && top != ranked::EscGuard::Top::Netplay;
+    const bool down = g_netplayEsc.Down(now, physical, covered);
+    static bool s_physical = false;
+    if (physical && !s_physical) { mod::Log("ranked_menu: Esc on the NETPLAY screen: %s (top=%d)", down ? "used by NETPLAY" : "ignored, a mod screen had it", static_cast<int>(top)); }
+    s_physical = physical;
+    return down;
+}
+
+// ゲームがキーボードを読むたびに呼ばれる。ゲームは Esc をここから読むので、止めるのも、「戻る」を伝えるのも、ここ。
+// 上にあるものが 1 つ戻る（取り消す）。消えた直後と、押しっぱなしの間も、渡さない（EscKey）
+void FilterGameEsc(uint8_t* keys)
+{
+    static bool s_down = false, s_kept = false;
+    const bool down = (keys[1] & 0x80) != 0;
+    if (!down && !s_down) { return; }
+    const ranked::EscGuard::Top top = EscTop();
+    bool back = false;
+    const bool kept = g_escKey.Apply(keys, NowMs(), top, &back);
+    if (back) { (top == ranked::EscGuard::Top::Dialog ? g_escDialog : g_escRequested) = true; }
+    if (down && (!s_down || kept != s_kept))   // 1 回の押下で 1 行
+    {
+        mod::Log("ranked_menu: Esc %s (top=%d, screen=%d)", !kept ? "passed to the game" : back ? "kept from the game: back" : "kept from the game: held or just closed", static_cast<int>(top), ReadScreenIndex());
+    }
+    s_down = down; s_kept = kept;
+}
+}
+
+// 窓のメッセージの Esc。ゲームは見ていないが、ほかの MOD や窓に渡さない。「戻る」を伝えるのは、ゲームの読み取りの側（二重に数えない）
 bool CaptureEscKey(bool keyDown, bool keyUp)
 {
-    if (!g_panelOpen)
-    {
-        // 成立の帯・確認のダイアログが出ている間も、Esc は、ゲームに渡さない（渡すと、ゲームが終了してしまう）。
-        // 確認のダイアログでは、Esc は「キャンセルする」と同じ
-        // 帯・窓が消えた直後と、取り消したあとの押しっぱなしも、渡さない
-        const ranked::EscGuard::Act act = g_escGuard.Key(NowMs(), g_dialogUp.load(),
-            keyDown ? ranked::EscGuard::Msg::Down : keyUp ? ranked::EscGuard::Msg::Up : ranked::EscGuard::Msg::Char);
-        if (act == ranked::EscGuard::Act::Cancel) { g_escDialog = true; }
-        return act != ranked::EscGuard::Act::Pass;
-    }
-    if (keyDown) { g_escRequested = true; }
-    return true;   // 押した・離した・文字、どれも、ゲームには渡さない（ゲームが終了してしまう）
+    using Guard = ranked::EscGuard;
+    return g_escGuard.Route(NowMs(), EscTop(), keyDown ? Guard::Msg::Down : keyUp ? Guard::Msg::Up : Guard::Msg::Char) != Guard::Act::Pass;
 }
+
+bool NetplayCancelKeyPressed()
+{
+    static ranked::CancelKey s_key;
+    const ranked::EscGuard::Top top = EscTop();
+    const bool down = (GetAsyncKeyState('X') & 0x8000) != 0 && netplay::key_ini::BoundKeyboardSlot(0x2D) < 0;   // 0x2D = X の走査コード
+    return s_key.Pressed(NowMs(), down, top != ranked::EscGuard::Top::None && top != ranked::EscGuard::Top::Netplay);
+}
+
+// 観戦の見張りのスレッドから（ほかのスレッドの値は、g_spectatorEsc の atomic だけを読む）
+bool SpectatorEscPressed(bool physical)
+{
+    static bool s_physical = false;
+    physical = physical || netplay::key_ini::TestEscDown();
+    const bool leave = g_spectatorEsc.Pressed(NowMs(), physical);
+    if (physical && !s_physical) { mod::Log("ranked_menu: Esc while spectating: %s", leave ? "stop spectating" : "ignored, a mod screen had it"); }
+    s_physical = physical;
+    return leave;
+}
+
+void SpectatorEscIdle() { g_spectatorEsc.Idle(NowMs()); }
 
 void RenderTick()
 {
     TickFromGameLoop();
+    const ranked::EscGuard::Top top = EscTop();
+    g_spectatorEsc.Publish(NowMs(), !netplay::key_ini::TestEscOff() && top != ranked::EscGuard::Top::None && top != ranked::EscGuard::Top::Netplay);
 }
 
 void PostFrameTick()
@@ -4309,10 +4992,18 @@ void PostFrameTick()
         const fr::ScreenId sc = fr::CaptureFrontendContext().screen;
         const bool inMatchScreen = sc == fr::ScreenId::CharacterSelect || sc == fr::ScreenId::Loading || sc == fr::ScreenId::Battle || sc == fr::ScreenId::Result;
         const bool underway = netplay::bridge::recovery::IsGameplayExitRecoveryInProgress() || netplay::bridge::recovery::HasPendingGameplayExitMenuEntry() || fr::IsReturningToFrontend();
-        if (underway || !inMatchScreen)
+        const netplay::bridge::NetbridgePhase phase = static_cast<netplay::bridge::NetbridgePhase>(netplay::bridge::GetStatus().phase);
+        const bool sessionLive = phase != netplay::bridge::NetbridgePhase::Idle && phase != netplay::bridge::NetbridgePhase::SessionEnded;
+        const ranked::AfterMatch what = ranked::DecideAfterMatch(inMatchScreen, underway, sessionLive);
+        if (what != ranked::AfterMatch::StartReturn)
         {
             mod::Log("ranked_menu: match over - the game is already returning to the menu (underway=%d screen=%d): not starting a second return", underway ? 1 : 0, static_cast<int>(sc));
             g_exitRecoveryPending = false;
+            if (what == ranked::AfterMatch::CancelSession)
+            {
+                mod::Log("ranked_menu: match over - the connection is still open (phase=%d) - closing it", static_cast<int>(phase));
+                netplay::bridge::CancelSession("ranked_match_end_no_return");
+            }
             return;
         }
     }
@@ -4365,7 +5056,9 @@ void MaybeRestartForUpdate()
     const ranked::SessionPhase ph = g_session.View(NowMs()).phase;
     const bool sessionIdle = ph == ranked::SessionPhase::Offline || ph == ranked::SessionPhase::Connecting
         || ph == ranked::SessionPhase::Connected || ph == ranked::SessionPhase::Failed;
-    const bool safe = sessionIdle && !g_pageOpen && !g_matchBusy.load() && TrialAllowed()
+    bool inviting = false;
+    { std::lock_guard<std::mutex> lock(g_mutex); inviting = InviteBusyLocked(); }
+    const bool safe = sessionIdle && !inviting && !g_pageOpen && !g_matchBusy.load() && TrialAllowed()
         && !netplay::ranked_match::Active() && netplay::ranked_match::ResultsPosted()
         && !fr2::IsReturningToFrontend() && fr2::CaptureFrontendContext().screen == fr2::ScreenId::Title
         && !netplay::hooks::IsNetplayMenuActive() && !netplay::hooks::IsInLobby()
@@ -4391,7 +5084,7 @@ void MaybeRestartForUpdate()
         const ranked::SessionPhase now = g_session.View(NowMs()).phase;
         const bool noMatch = now == ranked::SessionPhase::Offline || now == ranked::SessionPhase::Connecting || now == ranked::SessionPhase::Connected
             || now == ranked::SessionPhase::Failed || now == ranked::SessionPhase::Queued;
-        const bool canRestart = noMatch && !g_matchBusy.load() && TrialAllowed() && !g_exitRecoveryPending.load()
+        const bool canRestart = noMatch && !InviteBusyLocked() && !g_matchBusy.load() && TrialAllowed() && !g_exitRecoveryPending.load()
             && !netplay::ranked_match::Active() && netplay::ranked_match::ResultsPosted()
             && !fr2::IsReturningToFrontend() && fr2::CaptureFrontendContext().screen == fr2::ScreenId::Title && !netplay::hooks::IsInLobby();
         g_restartHold = canRestart;
@@ -4501,7 +5194,7 @@ void BackgroundTick()
         g_applyAfterFetch = false;   // 主メニューのスイッチ: 設定を読み終えたので、探し始める（または、やめる）
         ApplyWantedModeLocked();
     }
-    if (g_client == nullptr && g_bridge == nullptr && !netplay::ranked_match::Active() && !g_panelOpen && !g_previewOffer && g_previewBetween == 0 && !netplay::hooks::IsInLobby() && NowMs() >= g_localNoticeUntilMs && !g_pauseNotice.On())
+    if (g_client == nullptr && g_bridge == nullptr && !netplay::ranked_match::Active() && !g_panelOpen && !g_previewOffer && g_previewBetween == 0 && !g_previewLeave && !netplay::hooks::IsInLobby() && NowMs() >= g_localNoticeUntilMs && !g_pauseNotice.On())
     {
         g_hasDialog = false;
         g_dialogUp = false;
@@ -4512,6 +5205,7 @@ void BackgroundTick()
     const bool blockedAtStart = g_inputBlocked.load();
     HandleDialogKeysLocked();
     PumpSessionLocked();
+    DriveInviteLocked();
     UpdateDialogLocked();
     if (g_hasDialog.load())
     {
@@ -4542,7 +5236,7 @@ void BackgroundTick()
         }
         // スイッチが ON の間は、サーバーとの接続が切れない限り、探索を続ける（辞退・相手の辞退・応答なし・試合のあと、いずれも）。
         // 探していなければ、探し直す。メンテナンス中は、しない。連打しないよう、3秒は空ける。
-        if (ph == ranked::SessionPhase::Connected && !g_pageOpen && !g_panelOpen && g_pendingMode.empty()
+        if (ph == ranked::SessionPhase::Connected && !InviteBusyLocked() && !g_pageOpen && !g_panelOpen && g_pendingMode.empty()
             && !netplay::ranked_match::Active() && !WantMode().empty() && !g_exitRecoveryPending.load()
             && !netplay::bridge::recovery::IsGameplayExitRecoveryInProgress() && !netplay::bridge::recovery::HasPendingGameplayExitMenuEntry()
             && !netplay::bridge::frontend_return::IsReturningToFrontend()   // 画面を戻している間は、探し直さない
@@ -4552,7 +5246,7 @@ void BackgroundTick()
             g_pendingMode = WantMode();
             mod::Log("ranked_menu: switch is ON and the connection is up - searching again (%s)", g_pendingMode.c_str());
         }
-        if (!g_pageOpen && !netplay::ranked_match::FinalOpen() && !netplay::hooks::IsInLobby() && (ph == ranked::SessionPhase::Connected || ph == ranked::SessionPhase::Failed)   // ロビーにいる間は、人数を知らせるために、つないでおく
+        if (!g_pageOpen && !InviteBusyLocked() && !netplay::ranked_match::FinalOpen() && !netplay::hooks::IsInLobby() && (ph == ranked::SessionPhase::Connected || ph == ranked::SessionPhase::Failed)   // ロビーにいる間は、人数を知らせるために、つないでおく
             && g_pendingMode.empty() && NowMs() >= g_noticeUntilMs
             && !(ph == ranked::SessionPhase::Connected && !WantMode().empty() && NowMs() < g_nextResearchMs))   // 対戦後の待ちの間は、つないだまま（閉じると、探し直せない）
         {
@@ -4564,6 +5258,9 @@ void BackgroundTick()
 void ReportNewsScrollMax(int maxScroll) { g_newsScrollMax = maxScroll < 0 ? 0 : maxScroll; }
 bool HasDialog()
 {
+#if EFZ_LOBBY_DEMO
+    if (netplay::lobby::demo::Scenario().rfind("dlg_", 0) == 0) { return true; }
+#endif
     return g_hasDialog.load();
 }
 
@@ -4681,6 +5378,26 @@ bool InputBlocked()
 
 bool GetDialog(DialogInfo* out)
 {
+#if EFZ_LOBBY_DEMO
+    if (out != nullptr)   // 試験用: 承諾の帯・窓を、値だけで出す（押しても何も起きない）
+    {
+        const std::string scene = netplay::lobby::demo::Scenario();
+        if (scene == "dlg_offer" || scene == "dlg_banner")
+        {
+            DialogInfo d;
+            d.title = netplay::i18n::Tr("A ranked opponent was found. Join the match?");
+            d.detail = "Hanako_sample";
+            d.modeTag = "Ranked Match";
+            d.modeRanked = true;
+            d.urgent = true;
+            d.countdown = 12;
+            if (scene == "dlg_offer") { d.buttons[0] = netplay::i18n::Tr("Join"); d.buttons[1] = netplay::i18n::Tr("Cancel"); d.buttonCount = 2; }
+            else { d.banner = true; }
+            *out = d;
+            return true;
+        }
+    }
+#endif
     if (out == nullptr || !g_hasDialog.load()) { return false; }
     std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
     if (!lock.owns_lock()) { return false; }
@@ -4950,6 +5667,125 @@ void BeginRegistration()
     std::thread(RegistrationWorker).detach();
 }
 
+// プロフィールで「申し込む」を押した。つないで、自分の宛先が分かったら、DriveInviteLocked が送る
+void StartInviteLocked(const std::string& id, const std::string& name)
+{
+    if (id.empty() || InviteBusyLocked()) { return; }
+    const char* why = nullptr;
+    if (LauncherOwned()) { why = "Please use the launcher"; }
+    else if (!g_configChecked || !g_queueAllowed || g_udpHost.empty() || g_udpPort <= 0) { why = "The custom match could not be started"; }
+    else if (ranked::LeaveScreenStuck(static_cast<int>(netplay::bridge::frontend_return::CaptureFrontendContext().rawScreen))) { why = "Leave this screen first, then invite again"; }
+    if (why != nullptr) { ShowInviteMessageLocked(netplay::i18n::Tr(why)); return; }
+    g_inviteMsg.clear();
+    g_yielded = false;
+    g_yieldedBadToken = false;
+    RefreshTokenFromConfig();
+    if (g_client == nullptr) { g_client = new ranked::RankClient(); }
+    EnsureBridgeLocked();
+    if (g_session.View(NowMs()).phase == ranked::SessionPhase::Failed) { g_client->Stop(); g_session.Reset(); }
+    if (g_session.View(NowMs()).phase == ranked::SessionPhase::Offline)
+    {
+        g_session.OnConnecting();
+        if (!g_client->Start(g_serverUrl, g_token)) { g_session.OnClosed(0, "start failed"); }
+    }
+    g_inviteAsk = InviteAsk();
+    g_inviteAsk.on = true; g_inviteAsk.id = id; g_inviteAsk.name = name; g_inviteAsk.sinceMs = NowMs();
+    g_inviteGate.Reset(NowMs());
+    g_inviteGate.OpenNow(NowMs());
+    mod::Log("ranked_menu: custom invite - asking (id %s)", id.substr(0, 8).c_str());
+}
+
+// 招待の進行。PumpSessionLocked（届いた知らせを読む）のあとで呼ぶ
+void DriveInviteLocked()
+{
+    const uint64_t now = NowMs();
+    const ranked::SessionView v = g_session.View(now);
+    const bool matchFirst = v.phase == ranked::SessionPhase::Found || v.phase == ranked::SessionPhase::Accepted || v.phase == ranked::SessionPhase::Starting
+        || v.phase == ranked::SessionPhase::Playing || netplay::ranked_match::Active();
+    if (v.invite.state != ranked::InviteState::Incoming) { g_inviteAcceptWait = false; }
+    if (v.invite.state == ranked::InviteState::Incoming)
+    {
+        const int raw = static_cast<int>(netplay::bridge::frontend_return::CaptureFrontendContext().rawScreen);
+        const char* refuse = LauncherOwned() ? "launcher" : (g_netplayHold.Holding() || ranked::HoldsSearch(NetplaySessionNow())) ? "netplay session"
+            : g_exitRecoveryPending.load() || netplay::ranked_match::Active() ? "match" : ranked::LeaveScreenStuck(raw) ? "settings / replay select screen" : nullptr;
+        if (refuse != nullptr)
+        {
+            (void)g_session.TakeInviteAlert();
+            mod::Log("ranked_menu: custom invite - refused without asking (%s)", refuse);
+            g_session.RespondInvite(false, now);
+            return;
+        }
+        if (g_session.TakeInviteAlert()) { g_inviteScreening.Arrive(now); g_inviteShown = false; }
+        if (g_inviteScreening.Checking())
+        {
+            using V = ranked::InviteScreening::Verdict;
+            ranked::InviteScreening::Lists l;
+            l.support = g_fr.token == g_token ? g_fr.support : ranked::FriendSupport::Unknown;
+            l.loading = g_fr.loading;
+            l.startedMs = static_cast<uint64_t>(g_fr.startedAt);
+            l.ok = g_fr.loaded && !g_fr.failed;
+            l.relation = ranked::RelationOf(g_fr.f, g_fr.blocks, v.invite.id);
+            const V verdict = g_inviteScreening.Update(l, now);
+            if (verdict == V::Check) { FriendsEnsureLocked(0); return; }   // 届いてから読んだ一覧で決める
+            if (verdict == V::Refuse)
+            {
+                mod::Log("ranked_menu: custom invite - refused without asking (not a friend, id %s)", v.invite.id.substr(0, 8).c_str());
+                g_session.RespondInvite(false, now);
+                g_inviteScreening.End();
+                return;
+            }
+            g_inviteShown = true;
+            const int screen = ReadScreenIndex();
+            g_inviteSel = 1;
+            g_inviteMsg.clear();
+            g_inviteGate.Reset(now);
+            if (g_panelOpen || (screen != 1 && screen != 2 && screen != 3)) { g_inviteGate.OpenNow(now); }   // キャラ選択・読み込み・対戦画面では、まず帯で知らせる
+            NotifyOfferArrived();
+            EnsureBridgeLocked();   // 受けたときに伝える、自分の宛先
+            mod::Log("ranked_menu: custom invite - arrived (screen=%d panel=%d)", screen, g_panelOpen ? 1 : 0);
+        }
+        if (g_inviteAcceptWait && g_endpointState.load() != 1)
+        {
+            g_inviteAcceptWait = false;
+            if (g_endpointState.load() == 2) { g_session.SetEndpoint(g_endpoint.host, g_endpoint.port); } else { g_session.SetEndpoint(std::string(), 0); }
+            g_session.RespondInvite(true, now);
+        }
+    }
+    if (g_inviteAsk.on)
+    {
+        const bool ready = v.phase == ranked::SessionPhase::Connected || v.phase == ranked::SessionPhase::Queued;
+        if (matchFirst || v.invite.state != ranked::InviteState::None)
+        {
+            g_inviteAsk = InviteAsk();   // 先に、成立・別の招待が来た
+        }
+        else if (ready && g_endpointState.load() != 1)
+        {
+            if (g_endpointState.load() == 2) { g_session.SetEndpoint(g_endpoint.host, g_endpoint.port); } else { g_session.SetEndpoint(std::string(), 0); }
+            const InviteAsk ask = g_inviteAsk;
+            g_inviteAsk = InviteAsk();
+            if (!g_session.Invite(ask.id, ask.name, now)) { ShowInviteMessageLocked(netplay::i18n::Tr("The custom match could not be started")); }
+        }
+        else if (v.phase == ranked::SessionPhase::Failed || now - g_inviteAsk.sinceMs > 10000)
+        {
+            mod::Log("ranked_menu: custom invite - not connected (phase=%d endpoint=%d)", static_cast<int>(v.phase), g_endpointState.load());
+            g_inviteAsk = InviteAsk();
+            ShowInviteMessageLocked(netplay::i18n::Tr("The custom match could not be started"));
+        }
+    }
+    ranked::InviteOutcome outcome = ranked::InviteOutcome::None;
+    std::string who;
+    if (g_session.TakeInviteOutcome(&outcome, &who))
+    {
+        mod::Log("ranked_menu: custom invite - ended without a match (%d)", static_cast<int>(outcome));
+        const std::string text = InviteText(ranked::OutcomeText(outcome), who);
+        if (outcome == ranked::InviteOutcome::Cancelled && !g_inviteShown) {}   // 画面に出していない申し込み: 取り消されたことも、出さない
+        else if (outcome == ranked::InviteOutcome::Cancelled) { g_inviteToast = text; g_inviteToastUntilMs = now + 5000; }   // 受ける側: 帯で知らせるだけ
+        else if (!matchFirst) { ShowInviteMessageLocked(text); }
+    }
+    if (g_session.View(now).invite.state != ranked::InviteState::Incoming && g_session.View(now).invite.state != ranked::InviteState::Answered) { g_inviteShown = false; g_inviteScreening.End(); }
+    if (!g_inviteMsg.empty() && (matchFirst || now >= g_inviteMsgUntilMs)) { g_inviteMsg.clear(); }
+}
+
 void StartSearchLocked(const char* mode)
 {
     if (LauncherOwned())
@@ -5146,7 +5982,7 @@ std::string BuildRowPrimaryText(NetplayMenuAction action)
             return wantNow.empty() ? "SEARCH STOPS WHEN YOU LEAVE" : "SEARCH STARTS WHEN YOU LEAVE";
         }
     }
-        if (v.phase == SessionPhase::Queued) { return "SEARCHING (" + SearchLabel(v.searchMode) + ")"; }
+        if (v.phase == SessionPhase::Queued) { return ranked::SearchingKey(v.searchMode); }
         if (v.phase == SessionPhase::Starting) { return "CONNECTING..."; }
         if (v.phase == SessionPhase::Playing) { return "PLAYING"; }
         if (v.phase == SessionPhase::Found || v.phase == SessionPhase::Accepted) { return std::string(); }   // ダイアログで見せる

@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include <windows.h>
+#include "netplay/hooks/origin_return.h"
 
 namespace netplay::hooks::internal
 {
@@ -61,6 +62,8 @@ HostingOverlayState g_hostingOverlay = {};
 JoiningOverlayState g_joiningOverlay = {};
 DebugOverlayState g_debugOverlay = {};
 std::unique_ptr<netplay::lobby::LobbySession> g_lobbySession;
+netplay::lobby_list::Selection g_lobbySelection;
+void ResetLobbySelection() { g_lobbySelection = {}; }
 bool g_lobbyBackgrounded = false;
 bool g_lobbyPresenceLost = false;
 std::string g_lobbyPresenceChallenger;
@@ -549,6 +552,11 @@ static char HookedTitleUpdateImplBody(uint32_t screenContext)
     }
 
     g_titleConfirmDown = false;
+    if (netplay::origin_return::WantsTitle())   // prototype: on the way back to the training match
+    {
+        LeaveNetplayMenu(screenContext);
+        return 0;
+    }
     return UpdateNetplayMenu(screenContext);
 }
 

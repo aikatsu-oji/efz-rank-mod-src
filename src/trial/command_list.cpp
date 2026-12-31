@@ -185,6 +185,8 @@ void Open()
     mod::Log("command_list: opened ('%s', battle character '%s')", g_pages[static_cast<size_t>(g_page)].key.c_str(), now.c_str());
 }
 
+void PressBack() { g_testKey = 6; }   // 一覧の「戻る」を、1 回押したことにする
+
 bool MenuOpen()
 {
     return g_open.load();

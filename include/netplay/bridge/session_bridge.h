@@ -65,6 +65,7 @@ enum class HostStartFailure : uint8_t
 // (3 s without a refresh) so it can never stay on by mistake.
 void SetRankedMatchBusy(bool busy);
 bool IsRankedMatchBusy();
+bool IsRankedSession();   // the current (or last) session was started by the ranked driver, not from the NETPLAY menu
 class RankedStartScope   // the ranked driver wraps its own StartSession call with this
 {
 public:

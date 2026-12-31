@@ -93,6 +93,21 @@ bool SettingsFontHasText(const std::string& utf8);
 
 int MeasureRtTextWidth(RtTextProfile profile, const char* text);
 
+// NETPLAY の最初の画面（札）。中身は title_draw_layers が作り、描くだけ
+struct MainCardsView
+{
+    int selection = 0;
+    bool japanese = false;
+    float brightness = 1.0f;
+    std::string name, rank;
+    std::string rankedState, freeState;           // 「探索 OFF」「0:24」など
+    bool rankedSearching = false, freeSearching = false;
+    std::string searchNote;                       // 探している間の一言（空 = 出さない）
+    std::string optionsBadge;                     // 更新の印
+    std::string description;                      // 下の説明・状態の知らせ
+};
+
+float RtTextBrightness();   // 画面の暗転に合わせる明るさ（0〜1）
 void BeginRtTextFrame();
 void SubmitRtText(const RtTextItem& item);
 void SubmitRtOccluder(int x, int y, int w, int h);

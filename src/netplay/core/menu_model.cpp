@@ -1,4 +1,5 @@
 #include "netplay/core/menu_model.h"
+#include "netplay/core/main_menu_cards.h"
 #include "netplay/core/battle_log_menu.h"
 #include "netplay/core/i18n.h"
 #include "netplay/core/options_menu.h"
@@ -12,17 +13,27 @@
 
 namespace netplay::menu
 {
-constexpr std::array<NetplayMenuEntry, 9> kMainMenuEntries = {{
-    {NetplayMenuAction::OpenHost,     RowToIndex(NetplayObRow::Host),         "HOST"},
-    {NetplayMenuAction::OpenJoin,     RowToIndex(NetplayObRow::Join),         "JOIN"},
-    {NetplayMenuAction::OpenPlayerRooms, RowToIndex(NetplayObRow::PlayerRooms), "PLAYER_ROOMS"},
-    {NetplayMenuAction::OpenLobby,    RowToIndex(NetplayObRow::Lobby),        "LOBBY"},
+// 最初の画面の札（並びと移動の決まりは main_menu_cards.h）。HOST / JOIN の入り口は無い（中の画面と処理は残してある）。
+constexpr std::array<NetplayMenuEntry, 7> kMainMenuEntries = {{
     {NetplayMenuAction::RankedSearchRanked, RowToIndex(NetplayObRow::Blank),  "RANKED_MATCH"},
     {NetplayMenuAction::RankedSearchFree,   RowToIndex(NetplayObRow::Blank),  "FREE_MATCH"},
+    {NetplayMenuAction::OpenPlayerRooms, RowToIndex(NetplayObRow::PlayerRooms), "PLAYER_ROOMS"},
+    {NetplayMenuAction::OpenLobby,    RowToIndex(NetplayObRow::Lobby),        "LOBBY"},
     {NetplayMenuAction::OpenBattleLog, RowToIndex(NetplayObRow::BattleLog),   "BATTLE_LOG"},
     {NetplayMenuAction::OpenOptions,  RowToIndex(NetplayObRow::Options),      "OPTIONS"},
     {NetplayMenuAction::LeaveNetplay, RowToIndex(NetplayObRow::ReturnToTitle),"RETURN_TO_TITLE"},
 }};
+
+constexpr bool MainEntriesMatchCards()
+{
+    if (static_cast<int>(kMainMenuEntries.size()) != netplay::main_cards::kCount) { return false; }
+    for (int i = 0; i < netplay::main_cards::kCount; ++i)
+    {
+        if (kMainMenuEntries[static_cast<size_t>(i)].action != netplay::main_cards::kCards[i]) { return false; }
+    }
+    return true;
+}
+static_assert(MainEntriesMatchCards(), "main menu entries and cards differ");
 
 constexpr std::array<NetplayMenuEntry, 3> kHostMenuEntries = {{
     {NetplayMenuAction::HostStart, RowToIndex(NetplayObRow::Host), "HOST_START"},
