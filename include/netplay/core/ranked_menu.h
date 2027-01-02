@@ -223,7 +223,7 @@ void RequestMultiMenu(int tile = -1);   // tile: 開いたときに、カーソ�
 bool ExitRecoveryPending();       // the return to the menu after a match is waiting to be started (PostFrameTick starts it)
 void FrameHookTick();             // frame hook, every call: keeps the ranked session moving while the game update is stalled
 bool SoloFreezeWanted();          // frame hook: the opponent cannot hold the result screen; this side stops its own game update there
-bool HoldResultAfterPeerGone();   // frame hook: true = the teardown after the opponent left is held back this frame (the result screen stays)
+bool HoldResultAfterPeerGone(int signals);   // frame hook: true = the teardown after the opponent left is held back this frame (the result screen stays)
 // Called every frame while the battle update is held still: refreshes the game's input bytes so the menu can read the game's own key / pad bindings.
 void PumpInputWhileFrozen();
 bool PreviewFreezeHold();   // 試験用: 見本のカードの間、ゲームの更新を止める

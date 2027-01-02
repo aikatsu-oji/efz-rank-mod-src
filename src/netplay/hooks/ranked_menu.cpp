@@ -5295,7 +5295,7 @@ bool PreviewFreezeHold()
 
 // フレームのフックから: 相手のゲームが居なくなった（退出・切断）。リザルト画面で、まだ「対戦をやめる」を押していなければ、
 // ゲームの後始末（メニューへ戻す）を止めて、画面を残す。止めている間は、ゲームの更新も描画も来ないので、入力の読み取りと描画を、ここで回す。
-bool HoldResultAfterPeerGone()
+bool HoldResultAfterPeerGone(int signals)   // signals: 見えた合図（記録用）
 {
     static bool s_holding = false;
     if (!netplay::ranked_match::HoldResultScreen() || g_leaveRequested.load())
@@ -5310,7 +5310,7 @@ bool HoldResultAfterPeerGone()
         return true;
     }
     s_holding = true;
-    netplay::ranked_match::NotePeerGone();
+    netplay::ranked_match::NotePeerGone(signals);
     g_frozenPump = true;
     PumpInputWhileFrozen();
     g_frozenPump = false;

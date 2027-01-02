@@ -1,6 +1,7 @@
 #include "netplay/bridge/takeover_internal.h"
 #include "netplay/bridge/native_resource_state.h"
 #include "netplay/bridge/async_hosting.h"
+#include "ranked/session_end.h"
 #include "netplay/core/ranked_menu.h"
 #include "netplay/bridge/external_launcher_guard.h"
 #include "netplay/bridge/frontend_return.h"
@@ -7860,18 +7861,21 @@ static bool g_resultHoldWasActive = false;
 
 // Ranked: the opponent's game has gone (quit signal, console error, intercepted exit, helper exit). Peeks only - nothing is consumed,
 // so the normal teardown below runs unchanged once the hold is released.
-static bool PeerGoneSignalPendingForHold()
+// Returns which ones are set (ranked::SessionEndSignal); 0 = none.
+static int PeerGoneSignalsForHold()
 {
-    if (!g_dllExitProcessPatchesSaved) { return false; }
-    if (InterlockedCompareExchange(&g_revivalExitIntercepted, 0, 0) != 0 || HasPeerProcessExitSignal()) { return true; }
-    if (g_hostBlock != nullptr && InterlockedCompareExchange(&g_hostBlock->consoleErrorSerial, 0, 0) > 0) { return true; }
+    if (!g_dllExitProcessPatchesSaved) { return 0; }
+    int signals = 0;
+    if (InterlockedCompareExchange(&g_revivalExitIntercepted, 0, 0) != 0) { signals |= ranked::kEndExit; }
+    if (HasPeerProcessExitSignal()) { signals |= ranked::kEndHelper; }
+    if (g_hostBlock != nullptr && InterlockedCompareExchange(&g_hostBlock->consoleErrorSerial, 0, 0) > 0) { signals |= ranked::kEndConsole; }
     if (g_quitRingHeader != nullptr)
     {
         auto* const head = const_cast<LONG*>(&g_quitRingHeader[0]);
         auto* const tail = const_cast<LONG*>(&g_quitRingHeader[1]);
-        if (InterlockedCompareExchange(head, 0, 0) != InterlockedCompareExchange(tail, 0, 0)) { return true; }
+        if (InterlockedCompareExchange(head, 0, 0) != InterlockedCompareExchange(tail, 0, 0)) { signals |= ranked::kEndQuit; }
     }
-    return false;
+    return signals;
 }
 
 static int __fastcall OurPerFrameTickHook(void* exeThis, void*)
@@ -7884,7 +7888,8 @@ static int __fastcall OurPerFrameTickHook(void* exeThis, void*)
     static uint32_t s_heldFrames = 0;
     bool holdReleased = false;
     bool holdReturnPending = false;
-    if (g_localRoleFlag == kLocalRoleOnline && (PeerGoneSignalPendingForHold() || netplay::ranked_menu::SoloFreezeWanted() || g_resultHoldWasActive) && netplay::ranked_menu::HoldResultAfterPeerGone())
+    const int goneSignals = g_localRoleFlag == kLocalRoleOnline ? PeerGoneSignalsForHold() : 0;
+    if (g_localRoleFlag == kLocalRoleOnline && (goneSignals != 0 || netplay::ranked_menu::SoloFreezeWanted() || g_resultHoldWasActive) && netplay::ranked_menu::HoldResultAfterPeerGone(goneSignals))
     {
         ++s_heldFrames;
         g_resultHoldWasActive = true;

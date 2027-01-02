@@ -172,6 +172,15 @@ bool Check(const Fetcher& fetch, const std::string& currentVersion, const std::s
         if (error != nullptr) { *error = "no response"; }
         return false;
     }
+    // GitHub answers an error as a JSON object. That is a failed check (looked at again soon), not "up to date".
+    // Its own text is not passed on: the rate limit message contains the user's address.
+    json::Value root;
+    if (!json::Parse(body, &root) || !root.IsArray())
+    {
+        const bool limited = root.IsObject() && root.StringOr("message").find("rate limit") != std::string::npos;
+        if (error != nullptr) { *error = limited ? "GitHub rate limit" : "not a list of releases"; }
+        return false;
+    }
     Release r;
     const bool found = FindUpdate(body, currentVersion, AllowedPrefix(overrideBase), &r);
     if (newer != nullptr) { *newer = found; }

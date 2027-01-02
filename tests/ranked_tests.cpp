@@ -14,6 +14,7 @@
 #include "ranked/between_sync.h"
 #include "ranked/custom_invite.h"
 #include "ranked/sync_check.h"
+#include "ranked/session_end.h"
 #include "ranked/ranked_guard.h"
 #include "netplay/core/main_menu_cards.h"
 #include "netplay/core/i18n.h"
@@ -1458,6 +1459,18 @@ static void TestUdpBridge()
         // 制御パケットは、Revival に渡さない。READY は、相手に、フラグとして届く
         a.SendReady();
         CHECK(b.WaitReady(2000));
+        // 相手の MOD から最後に届いてからの時間（切れたときの記録用）。READY とゲームのデータでは、動かない
+        CHECK(b.PeerModAgoMs() == -1);
+        {
+            a.SendHello(false);
+            int64_t ago = -1;
+            for (int i = 0; i < 100 && ago < 0; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); ago = b.PeerModAgoMs(); }
+            CHECK(ago >= 0 && ago < 2000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            a.SendReady();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CHECK(b.PeerModAgoMs() >= 300);
+        }
         // 「続ける／やめる」が、相手に届く（直結）。古い・重複した知らせでは、戻らない
         {
             auto peerIs = [](UdpBridge& br, int round, int choice) {
@@ -1949,6 +1962,39 @@ void TestRankedGuard()
     CHECK(SyncMismatchDetail(2, 'h', 0, 255, 1, 'h', 3, 4) == "sync_mismatch_2_0_255_1_3_4r");
     CHECK(SyncMismatchDetail(1000, 'h', 999, -1, -3, 0, 70000, 255) == "sync_mismatch_99_255_255_0_255_255");
     CHECK(SyncMismatchDetail(99, 'h', 255, 255, 99, 'h', 255, 255).size() <= 40);
+    // the session ended during a match: where, by which signal, how long the opponent's mod had been silent, and the two answers (server: ^[a-z0-9_]{1,40}$)
+    {
+        SessionEndInfo e;
+        e.held = true; e.screen = 5; e.signals = kEndConsole; e.text = "Opponent quit or timed out."; e.heardAgoMs = 420; e.heardAgoEndMs = 5440; e.round = 1; e.mine = 0; e.peer = 0;
+        CHECK(SessionEndDetail(e) == "session_ended_h_s5_peer_r4_54_c00");
+        e.signals = kEndQuit | kEndConsole | kEndExit; e.peer = 2; e.mine = 1;
+        CHECK(SessionEndDetail(e) == "session_ended_h_s5_quit_r4_54_c12");
+        e.signals = kEndHelper | kEndExit; e.peer = -1;
+        CHECK(SessionEndDetail(e) == "session_ended_h_s5_helper_r4_54_c1x");
+        e.signals = kEndExit;
+        CHECK(SessionEndDetail(e) == "session_ended_h_s5_exit_r4_54_c1x");
+        SessionEndInfo n;   // not on the result screen: sent at once; never heard, never asked
+        n.screen = 3;
+        CHECK(SessionEndDetail(n) == "session_ended_n_s3_none_rx_cxx");
+        const auto sig = [&n](const char* origin, const char* text) { n.origin = origin; n.text = text; const std::string d = SessionEndDetail(n); return d.size() > 19 ? d.substr(19, d.find("_rx") - 19) : d; };
+        CHECK(sig("quit_ring", "Opponent quit or timed out.") == "quit");
+        CHECK(sig("console_error_disconnect", "Opponent quit or timed out.") == "peer" && sig("bypass_stall_console_error", "") == "cons");
+        CHECK(sig("console_error_disconnect", "DESYNC detected") == "desync" && sig("", "State not recoverable") == "desync" && sig("", "Something else") == "cons");
+        CHECK(sig("tick_exitprocess", "") == "exit" && sig("frame_exitprocess", "") == "exit" && sig("helper_death_watchdog", "") == "helper");
+        CHECK(sig("bypass_stall_syncframe_stalled", "") == "stall" && sig("bypass_stall_wall_timeout", "") == "stall" && sig("unknown", "") == "none");
+        // the longest one still fits, and nothing but [a-z0-9_] ever gets in
+        SessionEndInfo w;
+        w.held = true; w.screen = 100000; w.signals = kEndHelper; w.heardAgoMs = w.heardAgoEndMs = 99999999999LL; w.round = 3; w.mine = 77; w.peer = -5; w.text = "10.0.0.1 NAME";
+        const std::string longest = SessionEndDetail(w);
+        CHECK(longest == "session_ended_h_s99_helper_r999_999_cxx" && longest.size() <= 40);
+        for (const char* text : {"", "10.0.0.1 NAME", "desync!", "Opponent quit or timed out."})
+        {
+            w.signals = kEndConsole; w.text = text;
+            const std::string d = SessionEndDetail(w);
+            CHECK(d.size() <= 40 && d.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos);
+        }
+        CHECK(std::string(AbortNotice("self", SessionEndDetail(e))) == "MATCH ABORTED");
+    }
     // could not leave the game screen in time: the detail says where it started, where it is now, and how far the return got (server: ^[a-z0-9_]{1,40}$)
     CHECK(LeaveTimeoutDetail(3, 3, 7, true, true, false, false) == "leave_game_screen_timeout_3_3_7rp");
     CHECK(LeaveTimeoutDetail(1, 0, 10, false, false, true, true) == "leave_game_screen_timeout_1_0_10mt");
@@ -2373,6 +2419,19 @@ void TestModUpdater()
     Fetcher listFetch = [&](const std::string& url, std::string* body) { if (url == ReleasesUrl("")) { *body = list; return true; } return false; };
     CHECK(Check(listFetch, "0.1.0", "", &newer, &rr, &err) && newer && rr.version == "0.1.2");
     CHECK(Check(listFetch, "0.1.2", "", &newer, &rr, &err) && !newer);
+    // An answer that is not the list of releases is a failed check, not "up to date": GitHub answers a JSON object when its
+    // hourly limit is used up (0.1.41 then waited an hour before looking again).
+    const auto answers = [](const std::string& text) { return Fetcher([text](const std::string&, std::string* b) { *b = text; return true; }); };
+    err.clear(); newer = true;
+    CHECK(!Check(answers("{\"message\":\"API rate limit exceeded for 192.0.2.1. (See the documentation.)\"}"), "0.1.0", "", &newer, &rr, &err));
+    CHECK(!newer && err.find("rate limit") != std::string::npos);
+    CHECK(err.find("192.0.2.1") == std::string::npos);          // the log must not show the user's address
+    err.clear();
+    CHECK(!Check(answers("{\"message\":\"Not Found\"}"), "0.1.0", "", &newer, &rr, &err) && err == "not a list of releases");
+    err.clear();
+    CHECK(!Check(answers("<html>502</html>"), "0.1.0", "", &newer, &rr, &err) && err == "not a list of releases");
+    err.clear();
+    CHECK(Check(answers("[]"), "0.1.0", "", &newer, &rr, &err) && !newer && err.empty());      // an empty list is an answer
     CleanupLeftovers(path);
     CHECK(readFile(path + L".old") == "<missing>");
     DeleteFileW(path.c_str());

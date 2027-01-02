@@ -395,6 +395,11 @@ void UdpBridge::WorkerMain()
                     }
                     else if (kind == 'Y')   // ホストの Revival が待ち受けを始めた合図
                     {
+                        if (!payload.empty())   // 相手の MOD が動いているしるし（中身は問わない。切れたときの記録用）
+                        {
+                            std::lock_guard<std::mutex> lock(m_mutex);
+                            if (src == m_remoteAddr) { m_peerModMs = NowMs(); }
+                        }
                         if (payload.size() >= 2 && payload.size() <= 25 && payload[0] == 'V')   // 相手の版（ログ用）。古い版は、これを「準備できた」の合図として読む（害は無い）
                         {
                             bool ok = true;
@@ -733,6 +738,12 @@ bool UdpBridge::PeerGame(int* gameNo, char* role, int* p1, int* p2, uint32_t* se
     if (m_peerGame.gameNo < 1) { return false; }
     *gameNo = m_peerGame.gameNo; *role = m_peerGame.role; *p1 = m_peerGame.p1; *p2 = m_peerGame.p2; *seenTick = m_peerGame.seen;
     return true;
+}
+
+int64_t UdpBridge::PeerModAgoMs() const
+{
+    const uint64_t t = m_peerModMs.load();
+    return t == 0 ? -1 : static_cast<int64_t>(NowMs() - t);
 }
 
 void UdpBridge::PeerChoice(int* round, int* choice) const

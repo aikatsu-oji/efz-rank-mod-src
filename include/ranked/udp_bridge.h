@@ -82,6 +82,7 @@ public:
     void SendGame(int gameNo, char role, int p1, int p2);  // sync check: which game, this side's role, and the characters it sees (logs + the check; older versions ignore it)
     // Newest report from the opponent for a game (false = none yet). seenTick = GetTickCount at arrival. Older versions and the launcher never send it.
     bool PeerGame(int* gameNo, char* role, int* p1, int* p2, uint32_t* seenTick) const;
+    int64_t PeerModAgoMs() const;                          // ms since the opponent's mod was last heard (hello / choice / game / build; about once a second). -1 = never (the launcher, older versions). Diagnosis only
     void PeerChoice(int* round, int* choice) const;        // newest state from the opponent (round 0 = none yet)
     void SendKeepalive(const UdpAddr& server);             // keeps the NAT mapping alive while queued
 
@@ -114,6 +115,7 @@ private:
     struct PeerGameInfo { int gameNo = 0; char role = 0; int p1 = 255, p2 = 255; uint32_t seen = 0; };
     PeerGameInfo m_peerGame;            // newest sync-check report from the opponent; guarded by m_mutex
     std::atomic<int> m_peerHello{0};
+    std::atomic<uint64_t> m_peerModMs{0};     // when the opponent's mod was last heard (READY packets with a payload, from the confirmed opponent only)
     std::atomic<int> m_peerChoice{0};   // round * 4 + choice; only grows (late or repeated packets are ignored)
     std::atomic<bool> m_acceptPunch{false};   // true only while this side itself is punching (peer known): then answer PUNCH with ACK
     std::atomic<bool> m_stop{false};

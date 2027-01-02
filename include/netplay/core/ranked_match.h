@@ -63,7 +63,7 @@ bool FinalOpen();
 // While the result screen is on and the player has not pressed "quit", the frame hook holds that teardown back (ranked_menu::HoldResultAfterPeerGone).
 bool HoldResultScreen();                        // the result screen is on and the final card / prompt is still to be answered
 bool ResultScreenOn();                          // the game's result screen is being kept (for the snapshot behind the card)
-void NotePeerGone();                            // called by the frame hook while it holds: the opponent's game is gone
+void NotePeerGone(int signals);                            // called by the frame hook while it holds: the opponent's game is gone
 // The opponent cannot keep the result screen in sync (launcher, or an older mod). When the match ends on the result screen, this side keeps
 // it alone: the buttons are ignored on this side only (the match is over, so going out of sync does not matter).
 // SoloFreezeNow: the final card is up and the game update has stalled (the opponent's game silently stopped answering, so the netplay waits for

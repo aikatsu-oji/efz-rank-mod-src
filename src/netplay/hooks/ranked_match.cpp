@@ -8,9 +8,11 @@
 #include "ranked/between_sync.h"
 #include "ranked/custom_invite.h"
 #include "ranked/sync_check.h"
+#include "ranked/session_end.h"
 #include "ranked/ranked_guard.h"
 #include "netplay/bridge/async_hosting.h"
 #include "netplay/bridge/frontend_return.h"
+#include "netplay/bridge/gameplay_exit_recovery.h"
 #include "ranked/exit_safe_thread.h"
 #include "ranked/result_gate.h"
 #include "netplay/core/key_ini.h"
@@ -78,6 +80,8 @@ struct Driver
     int reportedHost = 0;
     int reportedGuest = 0;
     uint32_t peerLeftTick = 0;        // 相手が「やめる」を選んで、接続が切れた時刻
+    int liveScreen = -1;              // 対戦がつながっている間に、最後に見た画面（切れたときの記録用）
+    int64_t endHeardAgoMs = -1;       // 切れたと分かったときに、相手の MOD から最後に届いてから何 ms か
     ranked::BetweenSync between;      // 1本ごとの「続ける／やめる」
     ranked::SyncCheck sync;           // 対戦画面で、両側の「何本目・役割・キャラ」を突き合わせる（同期ズレの検知）
     uint32_t lastSyncTick = 0;        // 判定は、0.5 秒に 1 回
@@ -109,6 +113,7 @@ std::atomic<bool> g_soloHold{false};         // 相手が対応していない�
 std::atomic<int> g_soloFrames{0}, g_lastScreen{-1};
 std::atomic<uint32_t> g_peerGoneTick{0};      // 相手のゲームが居なくなったと、フレームのフックが知らせた時刻（0 = まだ）   // 決着後のリザルト画面を残している / もう戻ってよい
 std::atomic<int> g_gateFrames{0};
+std::atomic<int> g_peerGoneSignals{0};        // そのとき見えた合図（ranked::SessionEndSignal の和）。記録用
 constexpr int kAskFromFrame = 45;     // リザルト画面が出てから、確認を出すまで（勝った側の絵が、出そろってから）
 
 void ClearGate()
@@ -121,6 +126,7 @@ void ClearGate()
     g_finalLost = false;
     g_finalHeldSeen = false;
     g_peerGoneTick = 0;
+    g_peerGoneSignals = 0;
     g_soloHold = false;
     g_soloFrames = 0;
     g_stallFreeze = false;
@@ -161,6 +167,8 @@ void ResetDriver()
     g.loggedConfirmedGame = 0;
     g.loggedSilentPeer = false;
     g.peerLeftTick = 0;
+    g.liveScreen = -1;
+    g.endHeardAgoMs = -1;
     g.bridgePortBound = 0;
     g.lastHelloTick = 0;
     g.askRound = 0;
@@ -294,6 +302,28 @@ std::string StartFailReason(const netplay::bridge::NetbridgeStatus& st, bool fai
 {
     const bool console = st.consoleErrorText[0] != 0 && std::strcmp(st.errorMsg, st.consoleErrorText) == 0;
     return ranked::StartFailDetail(failedNow, st.errorMsg, console, netplay::bridge::LastHelperSpawnError());
+}
+
+// 対戦中に接続が終わったときの理由（サーバーのログに残る。見分けるための記録で、終わり方は変えない）
+std::string SessionEndReason(const netplay::bridge::NetbridgeStatus& st, bool held)
+{
+    ranked::SessionEndInfo e;
+    e.held = held;
+    e.screen = g.liveScreen;
+    e.signals = g_peerGoneSignals.load();
+    const char* origin = netplay::bridge::recovery::CurrentGameplayExitRecoveryOrigin();
+    e.origin = origin != nullptr ? origin : "";
+    e.text = st.consoleErrorText;
+    if (e.text.empty() && e.origin.find("console_error") != std::string::npos) { e.text = st.errorMsg; }   // 後始末で、先に消えていることがある
+    e.heardAgoMs = g.endHeardAgoMs;
+    e.heardAgoEndMs = g.bridge != nullptr ? g.bridge->PeerModAgoMs() : -1;
+    e.round = g.between.Round();
+    e.mine = g.between.Mine();
+    e.peer = g.between.Peer();
+    const std::string detail = ranked::SessionEndDetail(e);
+    mod::Log("ranked_match: session ended during the match: %s (phase=%d signals=%d origin=%s heard=%lldms/%lldms)", detail.c_str(), st.phase, e.signals,
+        e.origin.empty() ? "-" : e.origin.c_str(), static_cast<long long>(e.heardAgoMs), static_cast<long long>(e.heardAgoEndMs));
+    return detail;
 }
 
 void RaiseAbort(const char* reason, const char* log)
@@ -550,9 +580,9 @@ bool SoloFreezeNow()
     }
     return false;
 }
-void NotePeerGone()
+void NotePeerGone(int signals)
 {
-    if (g_peerGoneTick.load() == 0) { const uint32_t t = Now(); g_peerGoneTick = t == 0 ? 1 : t; mod::Log("ranked_match: the opponent's game is gone - the result screen is held"); }
+    if (g_peerGoneTick.load() == 0) { g_peerGoneSignals = signals; const uint32_t t = Now(); g_peerGoneTick = t == 0 ? 1 : t; mod::Log("ranked_match: the opponent's game is gone - the result screen is held"); }
 }
 void ServerEnded()
 {
@@ -980,6 +1010,7 @@ void Tick()
         const auto phase = static_cast<NetbridgePhase>(st.phase);
         if (phase == NetbridgePhase::Failed || phase == NetbridgePhase::SessionEnded || phase == NetbridgePhase::Idle || g_peerGoneTick.load() != 0)
         {
+            if (g.endHeardAgoMs < 0 && g.bridge != nullptr) { g.endHeardAgoMs = g.bridge->PeerModAgoMs(); }
             // リザルト画面にいる間に、相手が居なくなった: 相手が「やめる」を選んだあとなら、正常な終わり方。サーバーの知らせ（結果）を、少し待つ。
             // 来なければ、接続が切れたものとして、サーバーへ中断を伝え、画面は「対戦をやめる」を押すまで残す
             if (g_gateHeld.load())
@@ -987,6 +1018,7 @@ void Tick()
                 if (g.peerLeftTick == 0) { g.peerLeftTick = now == 0 ? 1 : now; }
                 if (now - g.peerLeftTick < 5000u) { return; }
                 mod::Log("ranked_match: no result after the opponent was gone - connection lost, keeping the result screen");
+                const std::string detail = SessionEndReason(st, true);   // 「続ける／やめる」の答えを消す前に
                 g.between.Reset();
                 g.askRound = 0;
                 g_askOpen = false;
@@ -996,11 +1028,18 @@ void Tick()
                 g_finalOpen = true;
                 g.abortEvent = true;
                 g.abortReason = "self";
-                g.abortDetail = "session_ended";
+                g.abortDetail = detail;
                 SetState(State::Finishing);
                 return;
             }
-            RaiseAbort("self", "session_ended");
+            RaiseAbort("self", SessionEndReason(st, false).c_str());
+        }
+        else
+        {
+            // ゲーム側の後始末は、接続の状態が変わるより先に始まり、画面をタイトルへ戻す。始まったあとの画面は、記録しない
+            const char* origin = netplay::bridge::recovery::CurrentGameplayExitRecoveryOrigin();
+            if (origin == nullptr || origin[0] == 0) { g.liveScreen = static_cast<int>(netplay::bridge::frontend_return::CaptureFrontendContext().rawScreen); }
+            else if (g.endHeardAgoMs < 0 && g.bridge != nullptr) { g.endHeardAgoMs = g.bridge->PeerModAgoMs(); }
         }
         return;
     }
